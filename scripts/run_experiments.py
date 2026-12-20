@@ -240,15 +240,20 @@ def main(argv=None) -> int:
     amounts = eng["Amount"].to_numpy(dtype=float)
     log(f"Feature columns ({len(X.columns)}): {list(X.columns)[:6]} ...")
 
-    # Optional stratified subsample (smoke tests only).
+    # Optional stratified subsample (smoke tests only). Split indices over
+    # np.arange so stratify picks rows proportionally; slice all payloads
+    # by the same index set. EDA below stays on the full clean dataset.
     n_rows_used = len(X)
     if args.sample_rows is not None and args.sample_rows < len(X):
-        X, y, amounts = train_test_split(
-            X, y, amounts,
-            n_samples=args.sample_rows,
+        keep_idx, _ = train_test_split(
+            np.arange(len(y)),
+            train_size=args.sample_rows,
             stratify=y,
             random_state=args.random_state,
         )
+        X = X.iloc[keep_idx].reset_index(drop=True)
+        y = y.iloc[keep_idx].reset_index(drop=True)
+        amounts = np.asarray(amounts)[keep_idx]
         n_rows_used = len(X)
         log(f"Subsampled to {n_rows_used} rows (stratified, seed {args.random_state}).")
 

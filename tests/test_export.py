@@ -155,6 +155,41 @@ class TestRunExperiments:
             assert np.allclose(sub["tp_amount_sum"] + sub["fn_amount_sum"],
                                sub["tp_amount_sum"].max())
 
+    def test_sample_rows_subsample(self, synthetic_csv, tmp_path):
+        out_dir = tmp_path / "artifacts_sampled"
+        rc = run_experiments.main(
+            [
+                "--input-path", str(synthetic_csv),
+                "--output-dir", str(out_dir),
+                "--models", "logistic_regression",
+                "--modes", "none",
+                "--n-splits", "2",
+                "--sample-rows", "300",
+                "--n-jobs", "1",
+                "--random-state", "7",
+            ]
+        )
+        assert rc == 0
+
+        meta = json.loads((out_dir / "experiment_meta.json").read_text())
+        assert meta["dataset"]["n_rows_used"] == 300
+        assert meta["cli"]["sample_rows"] == 300
+        # Full-dataset counts still recorded alongside the subsample.
+        assert meta["dataset"]["raw_rows"] == N_ROWS
+        assert meta["dataset"]["clean_rows"] == N_ROWS
+        assert meta["failures"] == []
+
+        # EDA stays on the full clean dataset (not the subsample).
+        eda = json.loads((out_dir / "eda_summary.json").read_text())
+        assert eda["clean_rows"] == N_ROWS
+        assert eda["fraud_count"] == N_FRAUD
+
+        # Fold validation sizes sum to the sampled row count.
+        folds = pd.read_csv(out_dir / "fold_metrics.csv")
+        assert len(folds) == 2  # 1 combo x 2 folds
+        assert folds["n_val"].sum() == 300
+        assert (folds["n_val"] == 150).all()
+
     def test_quick_flag_overrides(self):
         args = run_experiments.parse_args(["--quick"])
         assert args.n_splits == 2

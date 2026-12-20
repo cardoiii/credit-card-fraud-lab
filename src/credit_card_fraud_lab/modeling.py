@@ -225,6 +225,7 @@ def compare_models(
     resampling_modes=("none",),
     n_splits: int = 5,
     random_state: int = 42,
+    n_jobs: int = 1,
     amounts=None,
     fp_cost: float = 10.0,
     fn_cost: float = 100.0,
@@ -236,9 +237,10 @@ def compare_models(
     Returns ``(summary, results)``: ``summary`` is a DataFrame sorted by
     ``pr_auc`` descending with one row per (model, resampling) pair;
     ``results`` maps ``f"{model_name}__{resampling}"`` to the full result
-    dict from ``run_cv_experiment``.
+    dict from ``run_cv_experiment``. ``n_jobs`` is forwarded to the model
+    registry (RandomForest/XGBoost parallelism).
     """
-    registry = build_model_registry(random_state=random_state)
+    registry = build_model_registry(random_state=random_state, n_jobs=n_jobs)
     if models is None:
         models = tuple(registry)
 

@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+data/raw/
+data/processed/
+notebooks/__marimo__/cache/
+notebooks/__marimo__/sessions/
+artifacts/*.pkl
+artifacts/*.joblib
+.env

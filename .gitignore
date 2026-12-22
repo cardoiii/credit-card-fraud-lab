@@ -6,8 +6,7 @@ __pycache__/
 .ruff_cache/
 data/raw/
 data/processed/
-notebooks/__marimo__/cache/
-notebooks/__marimo__/sessions/
+notebooks/__marimo__/
 artifacts/*.pkl
 artifacts/*.joblib
 .env

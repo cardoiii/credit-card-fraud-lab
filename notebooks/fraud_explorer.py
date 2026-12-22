@@ -262,7 +262,7 @@ def pr_plot(pr_selector):
     _ax.set_xlabel("Decision threshold")
     _ax.set_ylabel("Recall")
     _ax.set_title("Precision-Recall trade-off (recall vs threshold)")
-    _ax.set_xlim(0, 1)
+    _ax.set_xlim(0, 1.02)
     _ax.set_ylim(0, 1.02)
     _ax.legend(fontsize=8, ncol=2)
     _fig

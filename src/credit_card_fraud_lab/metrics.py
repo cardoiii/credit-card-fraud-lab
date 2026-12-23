@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from sklearn.calibration import calibration_curve
 from sklearn.metrics import (
     average_precision_score,
+    brier_score_loss,
     confusion_matrix,
     confusion_matrix_at_thresholds,
     f1_score,
@@ -188,3 +190,306 @@ def business_cost_curve(
         curve["total_cost"] = curve["fn"] * fn_cost + curve["fp"] * fp_cost
     best = int(np.argmin(curve["total_cost"].to_numpy()))
     return curve, curve.iloc[best].to_dict()
+
+
+def payments_cost_curve(
+    y_true,
+    y_prob,
+    amounts,
+    *,
+    review_cost: float = 10.0,
+    chargeback_fee: float = 20.0,
+    decline_cost: float = 5.0,
+    period_days: float = 2.0,
+    thresholds=None,
+) -> tuple[pd.DataFrame, dict]:
+    """Review-budget-aware payments cost model per threshold.
+
+    Extends ``threshold_grid`` with the operational costs a payments team
+    actually incurs at each threshold:
+
+    - ``alerts = tp + fp``; ``reviewed_per_day = alerts / period_days``.
+    - ``missed_loss = fn_amount_sum + fn * chargeback_fee`` (missed dollars
+      plus a flat chargeback fee per missed fraud).
+    - ``review_total = alerts * review_cost``.
+    - ``false_decline_total = fp * decline_cost`` (good customers turned
+      away).
+    - ``total_cost = missed_loss + review_total + false_decline_total``.
+    - ``baseline_loss_no_review`` = all fraud dollars + ``n_fraud *
+      chargeback_fee`` (what reviewing nothing would cost).
+    - ``net_benefit = baseline_loss_no_review - total_cost``: dollars saved
+      versus the no-review baseline.
+
+    ``amounts`` is required (missed dollars need per-transaction values).
+    The optimal row minimises ``total_cost`` (equivalently maximises
+    ``net_benefit``); ties resolve to the lowest threshold via lexsort, so
+    the choice is deterministic even for unsorted user thresholds.
+    """
+    y, p = _validate(y_true, y_prob)
+    amounts_arr = np.asarray(amounts, dtype=float)
+    if amounts_arr.shape != p.shape:
+        raise ValueError("amounts must have the same length as y_true/y_prob.")
+
+    curve = threshold_grid(y, p, thresholds=thresholds, amounts=amounts_arr)
+
+    total_fraud_amount = float(amounts_arr[y == 1].sum())
+    n_fraud = int(np.count_nonzero(y == 1))
+    baseline_loss_no_review = total_fraud_amount + n_fraud * chargeback_fee
+
+    alerts = curve["tp"] + curve["fp"]
+    curve["alerts"] = alerts
+    curve["reviewed_per_day"] = alerts / period_days
+    curve["missed_loss"] = curve["fn_amount_sum"] + curve["fn"] * chargeback_fee
+    curve["review_total"] = alerts * review_cost
+    curve["false_decline_total"] = curve["fp"] * decline_cost
+    curve["baseline_loss_no_review"] = baseline_loss_no_review
+    curve["total_cost"] = (
+        curve["missed_loss"] + curve["review_total"] + curve["false_decline_total"]
+    )
+    curve["net_benefit"] = baseline_loss_no_review - curve["total_cost"]
+
+    costs = curve["total_cost"].to_numpy()
+    best = int(np.lexsort((curve["threshold"].to_numpy(), costs))[0])
+    return curve, curve.iloc[best].to_dict()
+
+
+def recall_at_review_budget(curve_df: pd.DataFrame, max_reviews_per_day: float) -> dict:
+    """Best-recall row of a cost curve that fits inside a review budget.
+
+    Selects the row maximising ``recall`` subject to
+    ``reviewed_per_day <= max_reviews_per_day``; ties break on higher
+    ``precision`` first, then lower ``reviewed_per_day``. Expects the output
+    of ``payments_cost_curve`` (or any frame carrying ``reviewed_per_day``,
+    ``threshold``, ``precision``, ``recall``, ``f1``, ``tp``, ``fp``,
+    ``fn``, ``tn``; ``net_benefit`` is passed through when present).
+
+    If no row fits the budget, returns ``{"threshold": None, ...}`` with
+    zeroed scores/counts and a ``reason`` field instead of raising.
+    """
+    required = {
+        "reviewed_per_day",
+        "threshold",
+        "precision",
+        "recall",
+        "f1",
+        "tp",
+        "fp",
+        "fn",
+        "tn",
+    }
+    missing = required - set(curve_df.columns)
+    if missing:
+        raise ValueError(
+            f"curve_df is missing required columns: {sorted(missing)}."
+        )
+
+    fits = curve_df[curve_df["reviewed_per_day"] <= max_reviews_per_day]
+    if fits.empty:
+        return {
+            "threshold": None,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "tp": 0,
+            "fp": 0,
+            "fn": 0,
+            "tn": 0,
+            "reviewed_per_day": 0.0,
+            "net_benefit": None,
+            "reason": "no threshold fits within the review budget",
+        }
+
+    best = (
+        fits.sort_values(
+            ["recall", "precision", "reviewed_per_day"],
+            ascending=[False, False, True],
+            kind="stable",
+        ).iloc[0]
+    )
+    out = {
+        "threshold": float(best["threshold"]),
+        "precision": float(best["precision"]),
+        "recall": float(best["recall"]),
+        "f1": float(best["f1"]),
+        "tp": int(best["tp"]),
+        "fp": int(best["fp"]),
+        "fn": int(best["fn"]),
+        "tn": int(best["tn"]),
+        "reviewed_per_day": float(best["reviewed_per_day"]),
+    }
+    if "net_benefit" in curve_df.columns:
+        out["net_benefit"] = float(best["net_benefit"])
+    return out
+
+
+def calibration_summary(
+    y_true, y_prob, n_bins: int = 10, strategy: str = "quantile"
+) -> tuple[float, pd.DataFrame]:
+    """Brier score plus the reliability table for a probability model.
+
+    Returns ``(brier, table)`` where ``brier`` is
+    ``sklearn.metrics.brier_score_loss`` (lower is better) and ``table`` is
+    the reliability curve as a DataFrame with columns
+    ``mean_predicted_prob`` and ``fraction_of_positives`` built by
+    ``sklearn.calibration.calibration_curve``. A perfectly calibrated model
+    has Brier 0.0 and ``fraction_of_positives`` tracking
+    ``mean_predicted_prob`` in every bin.
+    """
+    y, p = _validate(y_true, y_prob)
+    brier = float(brier_score_loss(y, p))
+    prob_true, prob_pred = calibration_curve(
+        y, p, n_bins=n_bins, strategy=strategy
+    )
+    table = pd.DataFrame(
+        {
+            "mean_predicted_prob": prob_pred,
+            "fraction_of_positives": prob_true,
+        }
+    )
+    return brier, table
+
+
+def evaluate_oof_threshold_transfer(
+    y_true,
+    y_prob,
+    fold_ids,
+    *,
+    amounts=None,
+    fp_cost: float = 10.0,
+    fn_cost: float = 100.0,
+    review_cost=None,
+    chargeback_fee=None,
+    decline_cost=None,
+) -> tuple[pd.DataFrame, dict]:
+    """Out-of-fold threshold transfer: tune on other folds, evaluate on fold k.
+
+    For every unique fold ``k`` in ``fold_ids`` the optimal operating
+    threshold is selected on folds ``!= k`` ONLY, then applied unchanged to
+    held-out fold ``k`` to compute the realised precision/recall/F1,
+    confusion counts, and cost. This measures how well a threshold chosen
+    from other data generalises — no tuning ever touches fold ``k``.
+
+    Cost model: when ``amounts`` and all three payments parameters
+    (``review_cost``, ``chargeback_fee``, ``decline_cost``) are provided,
+    held-out costs come from ``payments_cost_curve`` (``net_benefit`` is
+    populated); otherwise ``business_cost_curve`` is used and ``net_benefit``
+    is ``NaN`` (undefined in that model).
+
+    Returns ``(per_fold_df, aggregate_dict)``. ``per_fold_df`` has columns
+    ``fold, threshold, tp, fp, fn, tn, precision, recall, f1, total_cost,
+    net_benefit``; the aggregate reports fold count, mean precision/recall/
+    F1, summed ``total_cost``, and summed ``net_benefit`` (payments model
+    only, else ``None``).
+    """
+    y, p = _validate(y_true, y_prob)
+    folds_arr = np.asarray(fold_ids)
+    if folds_arr.shape != p.shape:
+        raise ValueError("fold_ids must have the same length as y_true/y_prob.")
+
+    amounts_arr = None
+    if amounts is not None:
+        amounts_arr = np.asarray(amounts, dtype=float)
+        if amounts_arr.shape != p.shape:
+            raise ValueError("amounts must have the same length as y_true/y_prob.")
+
+    use_payments = (
+        amounts_arr is not None
+        and review_cost is not None
+        and chargeback_fee is not None
+        and decline_cost is not None
+    )
+
+    rows = []
+    for k in np.unique(folds_arr):
+        train = folds_arr != k
+        held = folds_arr == k
+
+        # Select the threshold on folds != k ONLY.
+        if use_payments:
+            _, train_best = payments_cost_curve(
+                y[train],
+                p[train],
+                amounts_arr[train],
+                review_cost=review_cost,
+                chargeback_fee=chargeback_fee,
+                decline_cost=decline_cost,
+            )
+        else:
+            _, train_best = business_cost_curve(
+                y[train],
+                p[train],
+                fp_cost=fp_cost,
+                fn_cost=fn_cost,
+                amounts=amounts_arr[train] if amounts_arr is not None else None,
+            )
+        thr = float(train_best["threshold"])
+
+        # Evaluate that fixed threshold on held-out fold k ONLY.
+        yt = y[held]
+        pred = p[held] >= thr
+        tp = int(np.count_nonzero(pred & (yt == 1)))
+        fp = int(np.count_nonzero(pred & (yt == 0)))
+        fn = int(np.count_nonzero(~pred & (yt == 1)))
+        tn = int(np.count_nonzero(~pred & (yt == 0)))
+        precision = tp / (tp + fp) if (tp + fp) else 0.0
+        recall = tp / (tp + fn) if (tp + fn) else 0.0
+        f1 = (
+            2 * precision * recall / (precision + recall)
+            if (precision + recall)
+            else 0.0
+        )
+
+        missed_mask = held & (y == 1) & ~(p >= thr)
+        missed_amount = (
+            float(amounts_arr[missed_mask].sum())
+            if amounts_arr is not None
+            else 0.0
+        )
+        if use_payments:
+            alerts = tp + fp
+            total_cost = (
+                missed_amount
+                + fn * chargeback_fee
+                + alerts * review_cost
+                + fp * decline_cost
+            )
+            baseline = float(amounts_arr[held & (y == 1)].sum()) + int(
+                np.count_nonzero(yt == 1)
+            ) * chargeback_fee
+            net_benefit = baseline - total_cost
+        elif amounts_arr is not None:
+            total_cost = missed_amount + fp * fp_cost
+            net_benefit = np.nan
+        else:
+            total_cost = fn * fn_cost + fp * fp_cost
+            net_benefit = np.nan
+
+        rows.append(
+            {
+                "fold": int(k),
+                "threshold": thr,
+                "tp": tp,
+                "fp": fp,
+                "fn": fn,
+                "tn": tn,
+                "precision": precision,
+                "recall": recall,
+                "f1": f1,
+                "total_cost": float(total_cost),
+                "net_benefit": float(net_benefit),
+            }
+        )
+
+    per_fold = pd.DataFrame(rows)
+    aggregate = {
+        "cost_model": "payments" if use_payments else "business",
+        "n_folds": int(len(per_fold)),
+        "mean_precision": float(per_fold["precision"].mean()),
+        "mean_recall": float(per_fold["recall"].mean()),
+        "mean_f1": float(per_fold["f1"].mean()),
+        "total_cost": float(per_fold["total_cost"].sum()),
+        "net_benefit": (
+            float(per_fold["net_benefit"].sum()) if use_payments else None
+        ),
+    }
+    return per_fold, aggregate

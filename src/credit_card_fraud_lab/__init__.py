@@ -9,6 +9,12 @@ from credit_card_fraud_lab.data import (
     schema_report,
     split_features_target,
 )
+from credit_card_fraud_lab.drift import (
+    calculate_psi,
+    compute_drift_report,
+    ks_drift_test,
+    psi_status,
+)
 from credit_card_fraud_lab.metrics import (
     business_cost_curve,
     evaluate_at_threshold,
@@ -30,14 +36,18 @@ __all__ = [
     "build_model_registry",
     "build_pipeline",
     "business_cost_curve",
+    "calculate_psi",
     "compare_models",
+    "compute_drift_report",
     "drop_duplicates",
     "engineer_time",
     "evaluate_at_threshold",
+    "ks_drift_test",
     "load_data",
     "make_preprocessor",
     "prepare",
     "pr_curve_points",
+    "psi_status",
     "run_cv_experiment",
     "schema_report",
     "split_features_target",

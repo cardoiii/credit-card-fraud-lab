@@ -1,7 +1,7 @@
 [project]
 name = "credit-card-fraud-lab"
 version = "0.1.0"
-description = "Add your description here"
+description = "Leakage-free credit card fraud detection (XGBoost, RF, K-SMOTEENN), interactive marimo cost simulator, and 3NF SQL Server schema"
 readme = "README.md"
 authors = [
     { name = "cardoiii", email = "71239264+cardoiii@users.noreply.github.com" }

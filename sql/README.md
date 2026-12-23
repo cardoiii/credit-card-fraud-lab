@@ -10,7 +10,7 @@ fraud-investigation workflow.
 ## Files
 
 | File | Purpose |
-| --- | --- | |
+| --- | --- |
 | `CreditCardTransactionArchitecture.sql` | DDL for the 11-table, 5-level 3NF schema (T-SQL / SQL Server). |
 
 Analytical queries are not included yet; add them as `.sql` files in this directory when
@@ -109,15 +109,20 @@ erDiagram
 
 ## Security & design notes (flagged — DDL left unmodified)
 
-The script is valid T-SQL and was intentionally **not rewritten**. These are flags for a
-real deployment; none affect the schema's correctness as a portfolio/learning artifact.
+This DDL is a **conceptual 3NF schema** built for learning and portfolio purposes, not a
+production-ready design. The script is valid T-SQL and was intentionally **not rewritten**.
+The flags below describe what would change for a real deployment; none affect the schema's
+correctness as a teaching artifact.
 
-1. **`CREDIT_CARDS.CVV_Code` must not exist in production.** PCI-DSS Requirement 3.2
-   prohibits storing sensitive authentication data (CVV/CVC) after authorization, *even
-   if encrypted*. A production schema would drop this column entirely.
+1. **`CREDIT_CARDS.CVV_Code` is a placeholder, not production guidance.** Under PCI DSS,
+   CVV/CVC counts as sensitive authentication data that must not be retained after
+   authorization — even encrypted — so a real deployment would treat post-authorization
+   CVV storage as unsafe and drop the column. It exists here only to illustrate the full
+   card entity.
 2. **`CREDIT_CARDS.Card_Number` is a plaintext PAN.** Full card numbers in `VARCHAR(20)`
-   conflict with PCI-DSS PAN requirements (encrypt, truncate, or tokenize). Production
-   would store a token, or at most the last four digits for display.
+   are not safe to store unencrypted under PCI DSS; production systems would tokenize,
+   encrypt, or truncate the PAN (typically keeping at most the last four digits for
+   display).
 3. **No re-run guards.** There are no `DROP`/`IF OBJECT_ID` guards, so a second execution
    fails with "there is already an object named ...". Drop tables in reverse-dependency
    order (`FRAUD_CASES` first, `ISSUING_BANKS` last) or wrap in an idempotent script

@@ -1066,18 +1066,45 @@ def tab5_content(drift_fig, drift_kpi_strip, drift_table_widget):
 
 
 @app.cell
-def tab6_content():
+def gov_sql_preview():
+    """Collapsed accordion with the local SQL DDL text; GitHub pointer if the file is missing."""
+    try:
+        gov_sql_path = Path(__file__).resolve().parent.parent / "sql" / "CreditCardTransactionArchitecture.sql"
+    except NameError:
+        gov_sql_path = Path("sql/CreditCardTransactionArchitecture.sql")
+    if not gov_sql_path.exists():
+        gov_sql_path = Path("sql/CreditCardTransactionArchitecture.sql")
+
+    gov_sql_url = (
+        "https://github.com/cardoiii/credit-card-fraud-lab/blob/main/"
+        "sql/CreditCardTransactionArchitecture.sql"
+    )
+    if gov_sql_path.exists():
+        gov_sql_body = "```sql\n" + gov_sql_path.read_text(encoding="utf-8").rstrip() + "\n```"
+        gov_sql_preview = mo.accordion(
+            {"SQL DDL — sql/CreditCardTransactionArchitecture.sql (local copy)": mo.md(gov_sql_body)}
+        )
+    else:
+        gov_sql_preview = mo.md(
+            f"*The local SQL file is not on disk — view the DDL on GitHub: "
+            f"[sql/CreditCardTransactionArchitecture.sql]({gov_sql_url}).*"
+        )
+    return (gov_sql_preview,)
+
+
+@app.cell
+def tab6_content(gov_sql_preview):
     gov_pci_callout = mo.callout(
         mo.md(
             "**PCI DSS constraint — and a known gap in the SQL schema.** Under PCI DSS, "
             "production systems must **tokenize, encrypt, or truncate the PAN** (keeping at "
             "most the last four digits for display), and must **never retain CVV/CVC after "
             "authorization** — not even encrypted, since it is sensitive authentication data. "
-            "The conceptual DDL in [sql/CreditCardTransactionArchitecture.sql](../sql/CreditCardTransactionArchitecture.sql) "
+            "The conceptual DDL in [sql/CreditCardTransactionArchitecture.sql](https://github.com/cardoiii/credit-card-fraud-lab/blob/main/sql/CreditCardTransactionArchitecture.sql) "
             "does **not** yet do this: `CREDIT_CARDS` still carries a plaintext "
             "`Card_Number VARCHAR(20)` and a `CVV_Code VARCHAR(4)` column. Those are "
             "deliberately flagged as **conceptual-schema gaps** in "
-            "[sql/README.md](../sql/README.md) (Security & design notes, items 1–2) — the DDL "
+            "[sql/README.md](https://github.com/cardoiii/credit-card-fraud-lab/blob/main/sql/README.md) (Security & design notes, items 1–2) — the DDL "
             "is a teaching artifact left unmodified, not production guidance. Scoring real "
             "transactions must consume tokenized identifiers and engineered aggregates, never "
             "raw cardholder data elements."
@@ -1154,14 +1181,14 @@ def tab6_content():
           milliseconds, forcing feature stores and precomputed aggregates rather than batch joins.
 
         The operational world behind those columns is modelled in the normalized SQL layer:
-        [sql/CreditCardTransactionArchitecture.sql](../sql/CreditCardTransactionArchitecture.sql)
-        (11-table, 5-level 3NF DDL) and [sql/README.md](../sql/README.md) (normalization
+        [sql/CreditCardTransactionArchitecture.sql](https://github.com/cardoiii/credit-card-fraud-lab/blob/main/sql/CreditCardTransactionArchitecture.sql)
+        (11-table, 5-level 3NF DDL) and [sql/README.md](https://github.com/cardoiii/credit-card-fraud-lab/blob/main/sql/README.md) (normalization
         rationale). The ML pipeline consumes the flat CSV; the schema is the source-of-truth
         design those columns would come from in production.
         """
     )
 
-    tab6_content = mo.vstack([gov_narrative, gov_pci_callout])
+    tab6_content = mo.vstack([gov_narrative, gov_pci_callout, gov_sql_preview])
     return (tab6_content,)
 
 

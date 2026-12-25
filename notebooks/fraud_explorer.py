@@ -7,6 +7,10 @@
 # Pass 1 scope: app shell, header + thesis + KPI strip, tab container, Tab 1 (EDA &
 # data limits), Tab 2 (models & temporal split), and placeholder Tabs 3-6.
 #
+# Pass 2 scope: Tab 3 "Economics & Review Budget" interactive simulator (reads only
+# ``threshold_grids.csv`` + ``oos_thresholds.csv``); Tabs 4-6 renamed as short
+# placeholders for future passes.
+#
 # Run with:  uv run marimo run notebooks/fraud_explorer.py
 
 import marimo
@@ -426,10 +430,373 @@ def tab2_content(
 
 
 @app.cell
-def tab3_content():
-    tab3_content = mo.md(
-        "## Tab 3 - Calibration\n\n"
-        "_Placeholder - Pass 2 will render reliability diagrams from `calibration_curves.csv`._"
+def load_econ_data():
+    """Threshold grid + OOS transfer table powering the Tab 3 simulator."""
+    grid = pd.read_csv(artifact_dir / "threshold_grids.csv")
+    oos = pd.read_csv(artifact_dir / "oos_thresholds.csv")
+    return grid, oos
+
+
+@app.cell
+def econ_controls(comparison):
+    """Simulator controls: model, policy mode, cost sliders, threshold, budget."""
+    ranked = comparison.sort_values("pr_auc", ascending=False)
+    model_options = list(ranked["model_key"])
+
+    model_key = mo.ui.dropdown(
+        options=model_options,
+        value=model_options[0],
+        label="Model (default = best PR-AUC)",
+    )
+    policy_mode = mo.ui.radio(
+        options=[
+            "Payments P&L (Amount + Chargeback Fee)",
+            "Fixed Cost per Missed Fraud",
+        ],
+        value="Payments P&L (Amount + Chargeback Fee)",
+        label="Policy mode",
+    )
+    review_cost_s = mo.ui.slider(
+        start=0.0, stop=50.0, step=0.5, value=10.0, label="Review cost per alert ($)"
+    )
+    chargeback_fee_s = mo.ui.slider(
+        start=0.0, stop=100.0, step=1.0, value=20.0, label="Chargeback fee ($)"
+    )
+    decline_cost_s = mo.ui.slider(
+        start=0.0, stop=50.0, step=0.5, value=5.0, label="False-decline cost ($)"
+    )
+    fixed_missed_s = mo.ui.slider(
+        start=50.0,
+        stop=1000.0,
+        step=10.0,
+        value=100.0,
+        label="Fixed missed-fraud cost ($, fixed-cost mode only)",
+    )
+    thr_s = mo.ui.slider(
+        start=0.0001, stop=0.99, step=0.0001, value=0.5, label="Decision threshold"
+    )
+    budget_s = mo.ui.slider(
+        start=0.0,
+        stop=1000.0,
+        step=10.0,
+        value=250.0,
+        label="Daily review budget (alerts/day)",
+    )
+    return (
+        budget_s,
+        chargeback_fee_s,
+        decline_cost_s,
+        fixed_missed_s,
+        model_key,
+        policy_mode,
+        review_cost_s,
+        thr_s,
+    )
+
+
+@app.cell
+def econ_analysis(
+    budget_s,
+    chargeback_fee_s,
+    decline_cost_s,
+    fixed_missed_s,
+    grid,
+    model_key,
+    policy_mode,
+    review_cost_s,
+    thr_s,
+):
+    """Live slider-driven cost math over one model's threshold grid (no retraining).
+
+    Payments P&L mode: ``missed_loss = fn_amount_sum + fn * chargeback_fee``,
+    ``review_total = (tp + fp) * review_cost``, ``false_decline_total = fp *
+    decline_cost``; baseline = all-fraud loss. Fixed-cost mode swaps the amount
+    term for ``fn * fixed_missed``. Threshold slider snaps to the nearest grid row.
+    """
+    rows = (
+        grid[grid["model_key"] == model_key.value]
+        .sort_values("threshold")
+        .reset_index(drop=True)
+    )
+    rpd = (rows["tp"] + rows["fp"]).to_numpy(dtype=float) / PERIOD_DAYS
+    missed_loss = rows["fn_amount_sum"].to_numpy(dtype=float) + (
+        rows["fn"].to_numpy(dtype=float) * chargeback_fee_s.value
+    )
+    review_total = rpd * PERIOD_DAYS * review_cost_s.value
+    decline_total = rows["fp"].to_numpy(dtype=float) * decline_cost_s.value
+    total_fraud_amount = float(
+        rows["tp_amount_sum"].iloc[0] + rows["fn_amount_sum"].iloc[0]
+    )
+    total_fraud_count = float(rows["tp"].iloc[0] + rows["fn"].iloc[0])
+
+    fixed_mode = policy_mode.value == "Fixed Cost per Missed Fraud"
+    if fixed_mode:
+        total_cost = (
+            rows["fn"].to_numpy(dtype=float) * fixed_missed_s.value
+            + review_total
+            + decline_total
+        )
+        baseline_loss = total_fraud_count * fixed_missed_s.value
+    else:
+        total_cost = missed_loss + review_total + decline_total
+        baseline_loss = total_fraud_amount + total_fraud_count * chargeback_fee_s.value
+    net_benefit = baseline_loss - total_cost
+
+    work = pd.DataFrame(
+        {
+            "threshold": rows["threshold"].to_numpy(dtype=float),
+            "precision": rows["precision"].to_numpy(dtype=float),
+            "recall": rows["recall"].to_numpy(dtype=float),
+            "f1": rows["f1"].to_numpy(dtype=float),
+            "tp": rows["tp"].to_numpy(),
+            "fp": rows["fp"].to_numpy(),
+            "fn": rows["fn"].to_numpy(),
+            "tn": rows["tn"].to_numpy(),
+            "tp_amount_sum": rows["tp_amount_sum"].to_numpy(dtype=float),
+            "fn_amount_sum": rows["fn_amount_sum"].to_numpy(dtype=float),
+            "reviewed_per_day": rpd,
+            "missed_loss": missed_loss,
+            "review_total": review_total,
+            "false_decline_total": decline_total,
+            "total_cost": total_cost,
+            "net_benefit": net_benefit,
+        }
+    )
+
+    sel_idx = int(np.abs(work["threshold"].to_numpy() - thr_s.value).argmin())
+    opt_idx = int(np.argmax(work["net_benefit"].to_numpy()))
+    fits = work["reviewed_per_day"].to_numpy() <= budget_s.value
+    budget_ok = bool(fits.any())
+    sel_row = work.iloc[sel_idx]
+    opt_row = work.iloc[opt_idx]
+    if budget_ok:
+        bud_row = (
+            work[fits]
+            .sort_values(
+                ["net_benefit", "recall", "reviewed_per_day"],
+                ascending=[False, False, True],
+                kind="stable",
+            )
+            .iloc[0]
+        )
+    else:
+        bud_row = None
+    return bud_row, budget_ok, fixed_mode, opt_row, sel_row, work
+
+
+@app.cell
+def econ_kpis(bud_row, budget_ok, opt_row, sel_row):
+    """KPI comparison: selected vs unconstrained optimal vs best within budget."""
+
+    def fmt(label, row):
+        if row is None:
+            return f"| **{label}** | — | — | — | — | — | — | — | — |"
+        return (
+            f"| **{label}** | {row['threshold']:.4f} | {money(row['net_benefit'])} | "
+            f"{money(row['tp_amount_sum'])} | {money(row['fn_amount_sum'])} | "
+            f"{row['reviewed_per_day']:.1f} | {row['precision']:.3f} | "
+            f"{row['recall']:.3f} | {row['f1']:.3f} |"
+        )
+
+    note = (
+        ""
+        if budget_ok
+        else "\n> ⚠ No threshold on this grid fits the current daily review budget "
+        "(the minimum is ~10.5 alerts/day) — raise the budget slider.\n"
+    )
+    kpi_table = mo.md(
+        "### Selected vs Unconstrained Optimal vs Best-Within-Budget\n\n"
+        "| Scenario | Threshold | Net benefit | Fraud $ caught | Fraud $ missed | "
+        "Alerts/day | Precision | Recall | F1 |\n"
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+        f"{fmt('Selected', sel_row)}\n"
+        f"{fmt('Unconstrained Optimal', opt_row)}\n"
+        f"{fmt('Best Within Budget', bud_row)}\n"
+        f"{note}"
+    )
+    return (kpi_table,)
+
+
+@app.cell
+def econ_cost_fig(fixed_mode, opt_row, sel_row, work):
+    """Net benefit (payments mode) or total cost (fixed mode) vs threshold."""
+    cost_fig, cost_ax = plt.subplots(figsize=(9.0, 4.2))
+    if fixed_mode:
+        cost_ax.plot(work["threshold"], work["total_cost"], lw=1.5, color="#1f77b4")
+        cost_ax.set_ylabel("Total cost ($)")
+    else:
+        cost_ax.plot(work["threshold"], work["net_benefit"], lw=1.5, color="#1f77b4")
+        cost_ax.set_ylabel("Net benefit ($)")
+    cost_ax.set_xlabel("Decision threshold")
+    cost_ax.axvline(
+        sel_row["threshold"],
+        color="#d62728",
+        ls="--",
+        lw=1.2,
+        label=f"Selected {sel_row['threshold']:.4f}",
+    )
+    cost_ax.axvline(
+        opt_row["threshold"],
+        color="#2ca02c",
+        ls=":",
+        lw=1.4,
+        label=f"Optimal {opt_row['threshold']:.4f}",
+    )
+    cost_ax.axvline(0.5, color="gray", ls="-.", lw=1.0, label="Default 0.50")
+    cost_ax.legend(fontsize=8)
+    cost_fig.tight_layout()
+    plt.close(cost_fig)
+    return (cost_fig,)
+
+
+@app.cell
+def econ_recall_fig(budget_ok, budget_s, fixed_mode, sel_row, work):
+    """Recall and economics vs reviews/day, with the daily budget cap marked."""
+    recall_fig, recall_ax = plt.subplots(figsize=(9.0, 4.2))
+    w = work.sort_values("reviewed_per_day", kind="stable")
+    y_col = "total_cost" if fixed_mode else "net_benefit"
+    y_label = "Total cost ($)" if fixed_mode else "Net benefit ($)"
+    recall_ax.plot(
+        w["reviewed_per_day"], w["recall"], lw=1.5, color="#1f77b4", label="Recall"
+    )
+    recall_ax.plot(
+        sel_row["reviewed_per_day"],
+        sel_row["recall"],
+        "o",
+        color="#d62728",
+        ms=6,
+        label="Selected",
+    )
+    recall_ax.set_xlabel("Alerts reviewed per day")
+    recall_ax.set_ylabel("Recall", color="#1f77b4")
+    recall_ax.tick_params(axis="y", labelcolor="#1f77b4")
+    cost_ax2 = recall_ax.twinx()
+    cost_ax2.plot(
+        w["reviewed_per_day"], w[y_col], lw=1.5, color="#ff7f0e", label=y_label
+    )
+    cost_ax2.plot(
+        sel_row["reviewed_per_day"], sel_row[y_col], "o", color="#ff7f0e", ms=6
+    )
+    cost_ax2.set_ylabel(y_label, color="#ff7f0e")
+    cost_ax2.tick_params(axis="y", labelcolor="#ff7f0e")
+    recall_ax.axvline(
+        budget_s.value,
+        color="#d62728",
+        ls="--",
+        lw=1.2,
+        label=f"Budget {budget_s.value:.0f}/day",
+    )
+    title = "Recall & Economics vs Reviews/Day"
+    if not budget_ok:
+        title += " — no threshold fits the current budget"
+    recall_ax.set_title(title, fontsize=10)
+    h1, l1 = recall_ax.get_legend_handles_labels()
+    h2, l2 = cost_ax2.get_legend_handles_labels()
+    recall_ax.legend(h1 + h2, l1 + l2, fontsize=8, loc="lower right")
+    recall_fig.tight_layout()
+    plt.close(recall_fig)
+    return (recall_fig,)
+
+
+@app.cell
+def econ_cm_fig(model_key, sel_row):
+    """Annotated 2x2 confusion-matrix heatmap at the selected threshold."""
+    cm_fig, cm_ax = plt.subplots(figsize=(5.8, 4.6))
+    mat = np.array(
+        [
+            [sel_row["tn"], sel_row["fp"]],
+            [sel_row["fn"], sel_row["tp"]],
+        ],
+        dtype=float,
+    )
+    im = cm_ax.imshow(mat, cmap="Blues")
+    cm_ax.set_xticks([0, 1])
+    cm_ax.set_xticklabels(["Pred: legit", "Pred: fraud"])
+    cm_ax.set_yticks([0, 1])
+    cm_ax.set_yticklabels(["Actual: legit", "Actual: fraud"])
+    cells = [("TN", 0, 0), ("FP", 0, 1), ("FN", 1, 0), ("TP", 1, 1)]
+    for name, r, c in cells:
+        color = "white" if mat[r, c] > mat.max() / 2 else "black"
+        cm_ax.text(
+            c, r, f"{name}\n{int(mat[r, c]):,}", ha="center", va="center",
+            color=color, fontsize=10,
+        )
+    cm_ax.set_title(
+        f"Confusion matrix @ threshold {sel_row['threshold']:.4f} — {model_key.value}",
+        fontsize=10,
+    )
+    cm_fig.colorbar(im, ax=cm_ax, shrink=0.8)
+    cm_fig.tight_layout()
+    plt.close(cm_fig)
+    return (cm_fig,)
+
+
+@app.cell
+def oos_transfer(model_key, oos):
+    """Compact out-of-sample threshold-transfer table for the selected model."""
+    oos_rows = (
+        oos[oos["model_key"] == model_key.value]
+        .sort_values("fold")[["fold", "threshold", "precision", "recall", "f1", "net_benefit"]]
+    )
+    body = "\n".join(
+        f"| {int(r['fold'])} | {r['threshold']:.4f} | {r['precision']:.3f} | "
+        f"{r['recall']:.3f} | {r['f1']:.3f} | {money(r['net_benefit'])} |"
+        for _, r in oos_rows.iterrows()
+    )
+    oos_md = mo.md(
+        "### Out-of-Sample Threshold Transfer\n\n"
+        "Threshold tuned on the other folds, realized on the held-out fold. Net "
+        "benefit uses the experiment's fixed cost model ($10 review / $20 chargeback "
+        "/ $5 decline) — it does **not** respond to the sliders above.\n\n"
+        "| Fold | Tuned threshold | Precision | Recall | F1 | Net benefit (fixed) |\n"
+        "|---:|---:|---:|---:|---:|---:|\n"
+        f"{body}"
+    )
+    return (oos_md,)
+
+
+@app.cell
+def tab3_content(
+    budget_s,
+    chargeback_fee_s,
+    cm_fig,
+    cost_fig,
+    decline_cost_s,
+    fixed_missed_s,
+    kpi_table,
+    model_key,
+    oos_md,
+    policy_mode,
+    recall_fig,
+    review_cost_s,
+    thr_s,
+):
+    controls = mo.vstack(
+        [
+            mo.hstack([model_key, policy_mode], widths="equal"),
+            mo.hstack([review_cost_s, chargeback_fee_s, decline_cost_s], widths="equal"),
+            mo.hstack([fixed_missed_s, thr_s, budget_s], widths="equal"),
+        ]
+    )
+    tab3_content = mo.vstack(
+        [
+            mo.md(
+                "## Tab 3 — Economics & Review Budget\n\n"
+                "Every number below is recomputed live from `threshold_grids.csv` "
+                "(cross-validated confusion counts + fraud amounts) — no retraining, "
+                "no raw CSV. Switch the policy mode or drag any cost slider to see "
+                "how the optimal decision threshold moves."
+            ),
+            controls,
+            kpi_table,
+            mo.md("### Net Benefit (or Total Cost) vs Threshold"),
+            cost_fig,
+            mo.md("### Recall & Economics vs Reviews/Day (budget cap in red)"),
+            recall_fig,
+            mo.md("### Confusion Matrix at the Selected Threshold"),
+            cm_fig,
+            oos_md,
+        ]
     )
     return (tab3_content,)
 
@@ -437,8 +804,9 @@ def tab3_content():
 @app.cell
 def tab4_content():
     tab4_content = mo.md(
-        "## Tab 4 - Threshold Drift\n\n"
-        "_Placeholder - Pass 2 will visualize score / threshold drift from `drift_report.csv`._"
+        "## Tab 4 — Calibration & Explainability\n\n"
+        "_Placeholder — a later pass will add reliability diagrams and "
+        "model-agnostic explanations for the chosen model._"
     )
     return (tab4_content,)
 
@@ -446,8 +814,9 @@ def tab4_content():
 @app.cell
 def tab5_content():
     tab5_content = mo.md(
-        "## Tab 5 - Feature Importance\n\n"
-        "_Placeholder - Pass 2 will plot importances from `feature_importance.csv`._"
+        "## Tab 5 — Drift & Monitoring\n\n"
+        "_Placeholder — a later pass will visualize score / threshold drift and "
+        "ongoing monitoring signals over time._"
     )
     return (tab5_content,)
 
@@ -455,9 +824,9 @@ def tab5_content():
 @app.cell
 def tab6_content():
     tab6_content = mo.md(
-        "## Tab 6 - OOS Thresholds\n\n"
-        "_Placeholder - Pass 2 will show out-of-sample threshold selection from "
-        "`oos_thresholds.csv`._"
+        "## Tab 6 — Governance & Real Data\n\n"
+        "_Placeholder — a later pass will cover governance / compliance notes and "
+        "the path to scoring real (non-synthetic) transactions._"
     )
     return (tab6_content,)
 
@@ -475,10 +844,10 @@ def tabs(
         {
             "1. EDA & Data Limits": tab1_content,
             "2. Models & Temporal Split": tab2_content,
-            "3. Calibration": tab3_content,
-            "4. Threshold Drift": tab4_content,
-            "5. Feature Importance": tab5_content,
-            "6. OOS Thresholds": tab6_content,
+            "3. Economics & Review Budget": tab3_content,
+            "4. Calibration & Explainability": tab4_content,
+            "5. Drift & Monitoring": tab5_content,
+            "6. Governance & Real Data": tab6_content,
         }
     )
 

@@ -802,32 +802,366 @@ def tab3_content(
 
 
 @app.cell
-def tab4_content():
-    tab4_content = mo.md(
-        "## Tab 4 — Calibration & Explainability\n\n"
-        "_Placeholder — a later pass will add reliability diagrams and "
-        "model-agnostic explanations for the chosen model._"
+def cal_data():
+    """Load calibration artifacts + pick a sensible default model (lowest raw Brier)."""
+    cal_curves = pd.read_csv(artifact_dir / "calibration_curves.csv")
+    cal_meta = json.loads((artifact_dir / "experiment_meta.json").read_text(encoding="utf-8"))
+    cal_models = sorted(cal_curves["model_name"].unique().tolist())
+    cal_brier_lookup = cal_meta["calibration"]["brier"]
+    cal_raw_briers = {m: cal_brier_lookup.get(f"{m}__raw", float("inf")) for m in cal_models}
+    cal_default_model = min(cal_raw_briers, key=cal_raw_briers.get)
+    return cal_curves, cal_default_model, cal_meta, cal_models
+
+
+@app.cell
+def cal_model_picker(cal_default_model, cal_models):
+    cal_model = mo.ui.dropdown(
+        options=cal_models,
+        value=cal_default_model,
+        label="Model (default = lowest raw Brier)",
+    )
+    return (cal_model,)
+
+
+@app.cell
+def cal_reliability_fig(cal_curves, cal_model):
+    """Reliability diagram: raw vs sigmoid (Platt) vs isotonic vs the diagonal."""
+    cal_sel = cal_model.value
+    cal_rows = cal_curves[cal_curves["model_name"] == cal_sel].sort_values("mean_predicted_prob")
+    cal_fig, cal_ax = plt.subplots(figsize=(7.0, 5.2))
+    cal_max = max(0.002, float(cal_rows["mean_predicted_prob"].max()) * 1.2)
+    cal_ax.plot(
+        [0, cal_max], [0, cal_max],
+        color="#7f8c8d", linestyle="--", linewidth=1.2, label="perfect calibration",
+    )
+    for cal_method_name, cal_color_name, cal_marker_name in [
+        ("raw", "#2980b9", "o"),
+        ("sigmoid", "#e67e22", "s"),
+        ("isotonic", "#27ae60", "^"),
+    ]:
+        cal_sub = cal_rows[cal_rows["method"] == cal_method_name]
+        if len(cal_sub) == 0:
+            continue
+        cal_ax.scatter(
+            cal_sub["mean_predicted_prob"], cal_sub["fraction_of_positives"],
+            s=48, color=cal_color_name, marker=cal_marker_name, alpha=0.85,
+            edgecolors="white", linewidths=0.6, label=f"{cal_method_name} (n={len(cal_sub)})",
+        )
+    cal_ax.set_xlim(0, cal_max)
+    cal_ax.set_ylim(0, cal_max)
+    cal_ax.set_xlabel("Mean predicted probability")
+    cal_ax.set_ylabel("Observed fraud fraction in bin")
+    cal_ax.set_title(f"Reliability diagram — {cal_sel}")
+    cal_ax.legend(loc="upper left", fontsize=9)
+    plt.close(cal_fig)
+    return (cal_fig,)
+
+
+@app.cell
+def cal_brier_widget(cal_meta):
+    """Compact Brier-score comparison across the three calibrators."""
+    cal_brier_map = cal_meta["calibration"]["brier"]
+    cal_methods = ["raw", "sigmoid", "isotonic"]
+    cal_brier_rows = []
+    for cal_m in sorted({k.split("__")[0] for k in cal_brier_map}):
+        cal_row = {"model": cal_m}
+        for cal_method_col in cal_methods:
+            cal_row[cal_method_col] = cal_brier_map.get(f"{cal_m}__{cal_method_col}", float("nan"))
+        cal_vals = [cal_row[m] for m in cal_methods]
+        cal_best = int(np.nanargmin(cal_vals))
+        cal_row["best_method"] = cal_methods[cal_best]
+        cal_row["best_brier"] = cal_vals[cal_best]
+        cal_brier_rows.append(cal_row)
+    cal_brier_df = pd.DataFrame(cal_brier_rows)
+    cal_brier_widget = mo.ui.table(
+        cal_brier_df,
+        label=(
+            f"Brier score by calibrator ({cal_meta['calibration']['side']}, "
+            f"{cal_meta['calibration']['cv']}-fold CV) — lower is better"
+        ),
+        pagination=False,
+        selection=None,
+        show_search=False,
+        show_download=False,
+    )
+    return (cal_brier_widget,)
+
+
+@app.cell
+def shap_data():
+    """Load SHAP feature-importance artifact + list available models."""
+    shap_fi = pd.read_csv(artifact_dir / "feature_importance.csv")
+    shap_models = sorted(shap_fi["model_name"].unique().tolist())
+    shap_default_model = "xgboost_weighted" if "xgboost_weighted" in shap_models else shap_models[0]
+    return shap_default_model, shap_fi, shap_models
+
+
+@app.cell
+def shap_model_picker(shap_default_model, shap_models):
+    shap_model = mo.ui.dropdown(
+        options=shap_models,
+        value=shap_default_model,
+        label="XGBoost model",
+    )
+    return (shap_model,)
+
+
+@app.cell
+def shap_bar_fig(shap_fi, shap_model):
+    """Top 15 features by mean |SHAP|, colored by the sign of mean SHAP."""
+    shap_sel = shap_model.value
+    shap_sub = (
+        shap_fi[shap_fi["model_name"] == shap_sel]
+        .sort_values("mean_abs_shap", ascending=False)
+        .head(15)
+        .sort_values("mean_abs_shap")  # ascending => largest bar at top
+    )
+    shap_fig, shap_ax = plt.subplots(figsize=(7.5, 5.6))
+    shap_colors = ["#c0392b" if s < 0 else "#2980b9" for s in shap_sub["mean_shap"]]
+    shap_ax.barh(shap_sub["feature"], shap_sub["mean_abs_shap"], color=shap_colors, alpha=0.88)
+    for shap_i, (shap_abs, shap_signed) in enumerate(
+        zip(shap_sub["mean_abs_shap"], shap_sub["mean_shap"])
+    ):
+        shap_ax.text(shap_abs, shap_i, f"  {shap_signed:+.3f}", va="center", fontsize=8)
+    shap_ax.set_xlabel("mean |SHAP| (impact on fraud log-odds)")
+    shap_ax.set_title(f"Top 15 features — {shap_sel}  (red = pushes toward fraud, blue = toward legit)")
+    shap_ax.tick_params(axis="y", labelsize=9)
+    plt.close(shap_fig)
+    return (shap_fig,)
+
+
+@app.cell
+def tab4_content(cal_brier_widget, cal_fig, cal_model, shap_fig, shap_model):
+    cal_iso_note = mo.callout(
+        mo.md(
+            "**Isotonic calibration can overfit.** With only a few hundred fraud positives "
+            "in the out-of-time window, isotonic regression fits a flexible step function and "
+            "can memorize noise in sparse probability bins. When positives are scarce, prefer "
+            "sigmoid (Platt) scaling — compare the Brier scores above before trusting isotonic."
+        ),
+        kind="info",
+    )
+    cal_warn = mo.callout(
+        mo.md(
+            "**Warning — global SHAP is not customer-facing.** V1–V28 are anonymized PCA "
+            "components of the original transaction fields, not named business attributes. A "
+            "large |SHAP| on an anonymous component cannot be phrased as a reason a customer "
+            "could act on, so these attributions support *model understanding only* and must "
+            "never drive adverse-action notices (see Tab 6 — Reg B / ECOA)."
+        ),
+        kind="warn",
+    )
+    tab4_content = mo.vstack(
+        [
+            mo.md("## Tab 4 — Calibration & Explainability"),
+            mo.md(
+                "Calibration asks: *when the model outputs 0.30, is roughly 30% of those "
+                "transactions actually fraud?* We compare three calibrators on the "
+                "out-of-time test window, then inspect what the best tree model relies on."
+            ),
+            mo.hstack([cal_model, cal_brier_widget], widths=[1, 2]),
+            cal_fig,
+            cal_iso_note,
+            mo.md("### Feature importance (SHAP)"),
+            shap_model,
+            shap_fig,
+            cal_warn,
+        ]
     )
     return (tab4_content,)
 
 
 @app.cell
-def tab5_content():
-    tab5_content = mo.md(
-        "## Tab 5 — Drift & Monitoring\n\n"
-        "_Placeholder — a later pass will visualize score / threshold drift and "
-        "ongoing monitoring signals over time._"
+def drift_data():
+    """Load the drift report and count features per PSI band."""
+    drift_report = pd.read_csv(artifact_dir / "drift_report.csv")
+    drift_report = drift_report.sort_values("psi", ascending=False).reset_index(drop=True)
+    drift_stable = int((drift_report["psi"] < 0.10).sum())
+    drift_moderate = int(((drift_report["psi"] >= 0.10) & (drift_report["psi"] < 0.25)).sum())
+    drift_significant = int((drift_report["psi"] >= 0.25).sum())
+    return drift_moderate, drift_report, drift_significant, drift_stable
+
+
+@app.cell
+def drift_kpi_strip(drift_moderate, drift_significant, drift_stable):
+    drift_kpi_strip = mo.hstack(
+        [
+            mo.stat(label="Stable (PSI < 0.10)", value=drift_stable),
+            mo.stat(label="Moderate (0.10 - 0.25)", value=drift_moderate),
+            mo.stat(label="Significant (>= 0.25)", value=drift_significant),
+        ],
+        widths="equal",
+    )
+    return (drift_kpi_strip,)
+
+
+@app.cell
+def drift_psi_fig(drift_report):
+    """Top 15 features by PSI, color-coded by status, with 0.10 / 0.25 reference lines."""
+    drift_top = drift_report.head(15).sort_values("psi")  # ascending => largest bar at top
+    drift_fig, drift_ax = plt.subplots(figsize=(7.5, 5.6))
+    drift_status_colors = {"stable": "#27ae60", "moderate": "#f39c12", "significant": "#c0392b"}
+    drift_bar_colors = [drift_status_colors.get(s, "#7f8c8d") for s in drift_top["status"]]
+    drift_ax.barh(drift_top["column"], drift_top["psi"], color=drift_bar_colors, alpha=0.88)
+    drift_ax.axvline(0.10, color="#7f8c8d", linestyle="--", linewidth=1.0)
+    drift_ax.axvline(0.25, color="#7f8c8d", linestyle="--", linewidth=1.0)
+    drift_ax.text(0.10, len(drift_top) - 0.4, " 0.10", color="#7f8c8d", fontsize=8, va="bottom")
+    drift_ax.text(0.25, len(drift_top) - 0.4, " 0.25", color="#7f8c8d", fontsize=8, va="bottom")
+    drift_ax.set_xlabel("Population Stability Index (PSI)")
+    drift_ax.set_title("Top 15 features by PSI — early (0-36h) vs late (36-48h) window")
+    drift_ax.tick_params(axis="y", labelsize=9)
+    plt.close(drift_fig)
+    return (drift_fig,)
+
+
+@app.cell
+def drift_table_widget(drift_report):
+    drift_table_widget = mo.ui.table(
+        drift_report,
+        label="All monitored features (incl. KS stat & p-value) — click a header to sort",
+        pagination=True,
+        page_size=15,
+        selection=None,
+        show_search=True,
+        show_download=True,
+        max_height=420,
+    )
+    return (drift_table_widget,)
+
+
+@app.cell
+def tab5_content(drift_fig, drift_kpi_strip, drift_table_widget):
+    drift_info = mo.callout(
+        mo.md(
+            "**Two things to read carefully before acting on this report.**\n\n"
+            "1. **TimeOfDay PSI ~ 5.12 is a split-geometry artifact, not corruption.** The "
+            "reference window spans hours 0-36 (so hours 0-12 appear *twice*) while the late "
+            "window is only hours 36-48 (hours 12-24 once). The two histograms cover different "
+            "hour ranges, so PSI explodes — this reflects the 36h/12h train/test split, not a "
+            "data-quality defect.\n"
+            "2. **Live precision looks optimistic because of chargeback label lag.** Fraud "
+            "labels arrive 30-90 days after the transaction, so anything scored in the last few "
+            "weeks is not yet fully labeled. A near-term precision/recall readout is therefore "
+            "biased upward. *Score* drift is trustworthy immediately; *outcome* metrics need the "
+            "label-lag window to mature before you trust them."
+        ),
+        kind="info",
+    )
+    tab5_content = mo.vstack(
+        [
+            mo.md("## Tab 5 — Drift & Monitoring"),
+            mo.md(
+                "Population Stability Index (PSI) compares each feature's distribution in the "
+                "early window (transactions 0-36h) against the late window (36-48h). Bands: "
+                "**stable < 0.10**, **moderate 0.10-0.25**, **significant >= 0.25**."
+            ),
+            drift_kpi_strip,
+            drift_fig,
+            mo.md("### Full drift report"),
+            drift_table_widget,
+            drift_info,
+        ]
     )
     return (tab5_content,)
 
 
 @app.cell
 def tab6_content():
-    tab6_content = mo.md(
-        "## Tab 6 — Governance & Real Data\n\n"
-        "_Placeholder — a later pass will cover governance / compliance notes and "
-        "the path to scoring real (non-synthetic) transactions._"
+    gov_pci_callout = mo.callout(
+        mo.md(
+            "**PCI DSS constraint — and a known gap in the SQL schema.** Under PCI DSS, "
+            "production systems must **tokenize, encrypt, or truncate the PAN** (keeping at "
+            "most the last four digits for display), and must **never retain CVV/CVC after "
+            "authorization** — not even encrypted, since it is sensitive authentication data. "
+            "The conceptual DDL in [sql/CreditCardTransactionArchitecture.sql](../sql/CreditCardTransactionArchitecture.sql) "
+            "does **not** yet do this: `CREDIT_CARDS` still carries a plaintext "
+            "`Card_Number VARCHAR(20)` and a `CVV_Code VARCHAR(4)` column. Those are "
+            "deliberately flagged as **conceptual-schema gaps** in "
+            "[sql/README.md](../sql/README.md) (Security & design notes, items 1–2) — the DDL "
+            "is a teaching artifact left unmodified, not production guidance. Scoring real "
+            "transactions must consume tokenized identifiers and engineered aggregates, never "
+            "raw cardholder data elements."
+        ),
+        kind="danger",
     )
+
+    gov_narrative = mo.md(
+        r"""
+        ## Tab 6 — Governance & Real Data
+
+        This tab is narrative, not metrics: it describes how the models above would be operated
+        under bank-grade governance and what changes when you move from the anonymized MLG-ULB
+        CSV to a real issuing platform.
+
+        ### 1. Action tiers, tied to asymmetric costs
+
+        A fraud score is not a binary "block/allow" — it selects among **four actions**, each
+        with a different cost profile. The decision threshold from Tab 3 is the policy knob that
+        maps score → action:
+
+        | Tier | Score band | Action | Cost driver |
+        | --- | --- | --- | --- |
+        | **Approve** | very low | frictionless pass | ~0 (legit revenue preserved) |
+        | **3DS step-up** | low-mid | additional challenge (OTP / 3-D Secure) | small friction; **shifts chargeback liability to the issuer** under liability-shift rules |
+        | **Manual review** | mid-high | analyst queue | `REVIEW_COST` per alert; avoids false declines |
+        | **Decline** | very high | block transaction | `DECLINE_COST` (lost revenue + friction) but prevents the chargeback |
+
+        The asymmetry is the whole point: a **missed fraud** costs the transaction amount plus the
+        `CHARGEBACK_FEE`, while a **false decline** costs only `DECLINE_COST`. That gap is why we
+        optimize *recall under a review budget* and *net benefit* (Tab 3) instead of accuracy —
+        and why 3DS step-up sits between approve and decline: it catches fraud cheaply without
+        the full cost of a hard block.
+
+        ### 2. Model-risk governance (SR 11-7 / OCC 2011-12)
+
+        - **Independent validation.** A validation team separate from the builders re-runs the
+          experiments, checks for leakage, and signs off before deployment. The committed
+          artifacts in `artifacts/` are the evidence pack for that review.
+        - **Threshold is governed business policy, not a modeler's preference.** The operating
+          point chosen in Tab 3 must be documented, approved by risk/product owners, and versioned
+          — changing it is a change-control event, not a code tweak.
+        - **Champion / challenger with shadow mode.** The incumbent (champion) keeps making real
+          decisions while a challenger runs on live traffic *without acting*, so we compare
+          recall/precision/cost on identical data before any swap.
+        - **Rollback criteria.** Pre-defined triggers — e.g. significant PSI on a monitored
+          feature (Tab 5), recall dropping below a floor, or net benefit turning negative — that
+          automatically revert to the champion and page the on-call model owner.
+
+        ### 3. Compliance & fairness
+
+        - **Reg B / ECOA adverse action.** When a model contributes to a denial, the institution
+          must give specific reasons. The anonymized PCA components in Tab 4 **cannot** produce a
+          customer-actionable reason, so adverse-action flows need either a real-feature model or
+          a separate reason-code layer — never the raw SHAP output.
+        - **GDPR Art. 22.** meaningful human oversight and the right to contest an automated
+          decision; the manual-review tier is exactly the human-in-the-loop that satisfies this.
+        - **Disparate-impact testing.** Test outcomes across valid proxies ( geography, age band,
+          device type) for proxy discrimination. Never feed protected classes directly into the
+          model; test for them instead.
+
+        ### 4. What changes with real production data
+
+        The MLG-ULB CSV is a flat, anonymized snapshot. A real issuing platform adds features and
+        constraints the flat file cannot express:
+
+        - **Velocity features** — per-card and per-merchant transaction counts/amounts over a
+          rolling 24h window (the single strongest real-world fraud signal).
+        - **Card age** — days since issuance; brand-new cards behave very differently.
+        - **Device fingerprints** — device ID stability, geo-IP consistency, emulation signals.
+        - **Fraud-ring graphs** — entity-resolution / graph features that surface shared devices,
+          merchants, or billing addresses across accounts.
+        - **Streaming latency budgets** — real-time authorization scoring must complete in tens of
+          milliseconds, forcing feature stores and precomputed aggregates rather than batch joins.
+
+        The operational world behind those columns is modelled in the normalized SQL layer:
+        [sql/CreditCardTransactionArchitecture.sql](../sql/CreditCardTransactionArchitecture.sql)
+        (11-table, 5-level 3NF DDL) and [sql/README.md](../sql/README.md) (normalization
+        rationale). The ML pipeline consumes the flat CSV; the schema is the source-of-truth
+        design those columns would come from in production.
+        """
+    )
+
+    tab6_content = mo.vstack([gov_narrative, gov_pci_callout])
     return (tab6_content,)
 
 

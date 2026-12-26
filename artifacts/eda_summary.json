@@ -5,6 +5,7 @@
   "null_count": 0,
   "fraud_count": 473,
   "fraud_rate": 0.001667101358352777,
+  "time_note": "raw Time is monotonic seconds since the first transaction; TimeOfDay = Time % 86400; temporal splits and drift use raw Time vs cutoff.",
   "fraud_rate_by_hour": {
     "0": {
       "rows": 7647,

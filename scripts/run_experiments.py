@@ -5,15 +5,30 @@ Usage examples::
     uv run python scripts/run_experiments.py --quick
     uv run python scripts/run_experiments.py --models xgboost --modes none
     uv run python scripts/run_experiments.py --sample-rows 50000
+    uv run python scripts/run_experiments.py --temporal-cutoff-hours 48 --skip-shap
 
 Outputs (Git-safe: JSON/CSV only, no pickles, no full OOF dumps):
 
+Tier 1 (column-compatible with notebooks/fraud_explorer.py):
+
 - ``artifacts/eda_summary.json``        compact EDA over the clean dataset
-- ``artifacts/experiment_meta.json``    CLI config, counts, runtime, versions
-- ``artifacts/model_comparison.csv``    summary sorted by pr_auc + fold mean/std
+- ``artifacts/experiment_meta.json``    CLI config, counts, runtime, versions, stage notes
+- ``artifacts/model_comparison.csv``    summary sorted by pr_auc + fold mean/std + optimal threshold
 - ``artifacts/fold_metrics.csv``        per-fold rows for every model x mode
 - ``artifacts/pr_curves.csv``           PR curve points (<=500 per model_key)
 - ``artifacts/threshold_grids.csv``     shared threshold grid with amount sums
+
+Tier 2 (v2 fintech rigor):
+
+- ``artifacts/temporal_comparison.csv`` out-of-time train/test comparison per model
+- ``artifacts/calibration_curves.csv``  reliability tables (raw/sigmoid/isotonic)
+- ``artifacts/drift_report.csv``        per-column PSI/KS drift around the cutoff
+- ``artifacts/oos_thresholds.csv``      out-of-fold threshold transfer per fold
+- ``artifacts/feature_importance.csv``  native TreeSHAP importances for xgboost variants
+
+Skipped stages (``--skip-*``) produce no file. Every stage failure is recorded
+in ``experiment_meta.json`` under ``failures`` and forces exit code 1; a fatal
+CV-suite failure writes meta only and exits 1 without the model artifacts.
 """
 
 from __future__ import annotations
@@ -37,15 +52,35 @@ from credit_card_fraud_lab.data import (
     schema_report,
     split_features_target,
 )
-from credit_card_fraud_lab.metrics import pr_curve_points, threshold_grid
+from credit_card_fraud_lab.drift import compute_drift_report
+from credit_card_fraud_lab.metrics import (
+    business_cost_curve,
+    calibration_summary,
+    evaluate_at_threshold,
+    evaluate_oof_threshold_transfer,
+    payments_cost_curve,
+    pr_curve_points,
+    threshold_grid,
+)
 from credit_card_fraud_lab.modeling import (
     RESAMPLING_MODES,
-    build_model_registry,
-    build_pipeline,
-    compare_models,
+    build_estimator_pipeline,
+    build_extended_model_registry,
+    compute_xgb_treeshap,
+    fit_and_predict_calibrated,
+    make_temporal_split,
+    run_cv_suite_cached,
 )
 
 PR_CURVE_MAX_POINTS = 500
+FP_COST = 10.0  # false-positive review cost used by business_cost_curve
+FN_COST = 100.0  # fixed missed-fraud cost used only when amounts are absent
+DRIFT_N_BINS = 10
+PSI_THRESHOLDS = {"stable": "<0.10", "moderate": "0.10-0.25", "significant": ">=0.25"}
+SHAP_CAVEAT = (
+    "V1-V28 are anonymized PCA components; TreeSHAP attributions are "
+    "diagnostic only and must not be used as customer-facing adverse-action reasons."
+)
 
 
 def log(message: str) -> None:
@@ -71,7 +106,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=-1,
         help="forwarded to RandomForest, XGBoost, and EditedNearestNeighbours",
     )
-    parser.add_argument("--models", default=None, help="comma-separated registry subset")
+    parser.add_argument(
+        "--models",
+        default=None,
+        help="comma-separated subset of the extended registry (default: all 7)",
+    )
     parser.add_argument("--modes", default=None, help="comma-separated none,k_smoteenn subset")
     parser.add_argument(
         "--drop-raw-time",
@@ -96,8 +135,23 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--quick",
         action="store_true",
-        help="convenience: n_splits=2, sample_rows=10000, modes=none,k_smoteenn",
+        help="convenience: n_splits=2, sample_rows=10000, modes=none,k_smoteenn, calibration cv=2",
     )
+    # --- Tier 2 flags -------------------------------------------------------
+    parser.add_argument(
+        "--temporal-cutoff-hours",
+        type=float,
+        default=36.0,
+        help="raw-Time seconds / 3600 split point for temporal and drift stages",
+    )
+    parser.add_argument("--review-cost", type=float, default=10.0)
+    parser.add_argument("--chargeback-fee", type=float, default=20.0)
+    parser.add_argument("--decline-cost", type=float, default=5.0)
+    parser.add_argument("--shap-max-rows", type=int, default=2000)
+    parser.add_argument("--skip-temporal", action="store_true")
+    parser.add_argument("--skip-calibration", action="store_true")
+    parser.add_argument("--skip-shap", action="store_true")
+    parser.add_argument("--skip-drift", action="store_true")
     args = parser.parse_args(argv)
 
     # --quick fills in only flags the user did not pass explicitly (sentinel
@@ -111,8 +165,10 @@ def parse_args(argv=None) -> argparse.Namespace:
             args.modes = "none,k_smoteenn"
     if args.n_splits is None:
         args.n_splits = 5
+    # Calibration CV stays tiny under --quick; otherwise the sklearn default.
+    args.calibration_cv = 2 if args.quick else 3
 
-    registry_keys = set(build_model_registry())
+    registry_keys = set(build_extended_model_registry())
     args.model_list = [m.strip() for m in args.models.split(",")] if args.models else sorted(registry_keys)
     unknown_models = [m for m in args.model_list if m not in registry_keys]
     if unknown_models:
@@ -183,6 +239,10 @@ def build_eda_summary(clean_df: pd.DataFrame, raw_rows: int, n_duplicates: int, 
         "null_count": int(null_count),
         "fraud_count": int(y.sum()),
         "fraud_rate": float(y.mean()),
+        "time_note": (
+            "raw Time is monotonic seconds since the first transaction; "
+            "TimeOfDay = Time % 86400; temporal splits and drift use raw Time vs cutoff."
+        ),
         "fraud_rate_by_hour": fraud_rate_by_hour,
         "amount_quantiles": amount_quantiles,
         "amount_log_histogram": {
@@ -192,22 +252,25 @@ def build_eda_summary(clean_df: pd.DataFrame, raw_rows: int, n_duplicates: int, 
     }
 
 
-class _LabelProbe:
-    """Minimal estimator that records the label dtype its fit() receives.
-
-    Used once to confirm whether the estimator downstream of KMeansSMOTE +
-    ENN sees float64 labels (imblearn's resamplers can upcast).
-    """
-
-    def __init__(self) -> None:
-        self.seen_label_dtype = None
-
-    def fit(self, X, y):
-        self.seen_label_dtype = np.asarray(y).dtype
-        return self
-
-    def predict_proba(self, X):
-        return np.full((len(X), 2), 0.5)
+def base_meta(args, raw, clean, n_duplicates, null_count, n_rows_used, X, y, t0, failures) -> dict:
+    """Meta skeleton shared by the fatal-suite path and the final write."""
+    return {
+        "cli": {k: v for k, v in vars(args).items() if not k.endswith("_list")},
+        "dataset": {
+            "raw_rows": int(len(raw)),
+            "clean_rows": int(len(clean)),
+            "duplicates_removed": int(n_duplicates),
+            "null_count": null_count,
+            "n_rows_used": int(n_rows_used),
+            "n_features": int(X.shape[1]),
+            "fraud_count": int(np.asarray(y).sum()),
+            "fraud_rate": float(np.asarray(y).mean()),
+        },
+        "feature_columns": list(X.columns),
+        "runtime_seconds": round(time.perf_counter() - t0, 2),
+        "versions": installed_versions(),
+        "failures": failures,
+    }
 
 
 def downsample_curve(curve: pd.DataFrame, max_points: int = PR_CURVE_MAX_POINTS) -> pd.DataFrame:
@@ -222,11 +285,12 @@ def downsample_curve(curve: pd.DataFrame, max_points: int = PR_CURVE_MAX_POINTS)
 def main(argv=None) -> int:
     args = parse_args(argv)
     t0 = time.perf_counter()
-
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
+    failures: list[dict] = []
 
-    # 1. Load, inspect, dedupe, engineer.
+    # 1. Load, inspect, dedupe, engineer. raw_time is captured BEFORE
+    # engineer_time so temporal/drift stages split on true seconds.
     log(f"Loading {args.input_path} ...")
     raw = load_data(args.input_path)
     log(f"Raw shape: {raw.shape}")
@@ -234,15 +298,17 @@ def main(argv=None) -> int:
     null_count = int(report["null_count"].sum())
     log(f"Null count in raw data: {null_count}")
     clean, n_duplicates = drop_duplicates(raw)
+    raw_time_full = clean["Time"].to_numpy(dtype=float)
+    raw_time = raw_time_full
     log(f"Clean shape: {clean.shape} (duplicates removed: {n_duplicates})")
     eng = engineer_time(clean, add_cyclical=args.add_cyclical, drop_raw_time=args.drop_raw_time)
     X, y = split_features_target(eng)
     amounts = eng["Amount"].to_numpy(dtype=float)
     log(f"Feature columns ({len(X.columns)}): {list(X.columns)[:6]} ...")
 
-    # Optional stratified subsample (smoke tests only). Split indices over
-    # np.arange so stratify picks rows proportionally; slice all payloads
-    # by the same index set. EDA below stays on the full clean dataset.
+    # 2. Optional stratified subsample (smoke tests only). Split indices over
+    # np.arange so stratify picks rows proportionally; slice every payload by
+    # the same index set. EDA and drift stay on the full clean dataset.
     n_rows_used = len(X)
     if args.sample_rows is not None and args.sample_rows < len(X):
         keep_idx, _ = train_test_split(
@@ -254,142 +320,116 @@ def main(argv=None) -> int:
         X = X.iloc[keep_idx].reset_index(drop=True)
         y = y.iloc[keep_idx].reset_index(drop=True)
         amounts = np.asarray(amounts)[keep_idx]
+        raw_time = np.asarray(raw_time)[keep_idx]
         n_rows_used = len(X)
         log(f"Subsampled to {n_rows_used} rows (stratified, seed {args.random_state}).")
 
-    # 2. EDA summary artifact (post-engineering frame: needs TimeOfDay).
+    # 3. EDA artifact (full post-engineering frame: needs TimeOfDay).
     eda = build_eda_summary(eng, raw_rows=len(raw), n_duplicates=n_duplicates, null_count=null_count)
     eda_path = output_dir / "eda_summary.json"
     eda_path.write_text(json.dumps(eda, indent=2))
     log(f"Wrote {eda_path} (fraud_rate={eda['fraud_rate']:.4f})")
 
-    # 3. Confirm the label dtype reaching the estimator after KMeansSMOTE + ENN.
+    # 4. Shared temporal split on raw Time (used by temporal + calibration).
+    # A degenerate cutoff raises ValueError; both stages are then skipped.
+    cutoff_seconds = args.temporal_cutoff_hours * 3600.0
+    train_idx = test_idx = None
+    try:
+        train_idx, test_idx = make_temporal_split(raw_time, cutoff_seconds=cutoff_seconds)
+        log(
+            f"Temporal split @ {args.temporal_cutoff_hours}h: "
+            f"{len(train_idx)} train / {len(test_idx)} test"
+        )
+    except ValueError as exc:
+        failures.append({"stage": "temporal_split", "error": str(exc)})
+        log(f"Temporal split unavailable ({exc}); temporal + calibration stages skipped.")
+
+    # 5. Main CV suite: resampling fit ONCE per fold, shared across models.
+    y_arr = np.asarray(y)
     kmeans_kwargs = {
         "kmeans_estimator": args.kmeans_clusters,
         "cluster_balance_threshold": args.cluster_balance_threshold,
         "random_state": args.random_state,
     }
     enn_kwargs = {"n_jobs": args.n_jobs}
-    if "k_smoteenn" in args.mode_list:
-        probe = _LabelProbe()
-        pipe = build_pipeline(
-            probe,
-            list(X.columns),
-            resampling="k_smoteenn",
+    log(
+        f"CV suite: {len(args.model_list)} models x {len(args.mode_list)} modes, "
+        f"{args.n_splits}-fold ..."
+    )
+    try:
+        summary, results = run_cv_suite_cached(
+            X,
+            y_arr,
+            models=args.model_list,
+            resampling_modes=tuple(args.mode_list),
+            n_splits=args.n_splits,
             random_state=args.random_state,
+            n_jobs=args.n_jobs,
             kmeans_smote_kwargs=kmeans_kwargs,
             enn_kwargs=enn_kwargs,
+            progress_fn=log,
         )
-        pipe.fit(X, np.asarray(y).astype(np.int64))
-        dtype = probe.seen_label_dtype
-        log(f"Label dtype reaching estimator after KMeansSMOTE+ENN: {dtype}")
-        if dtype == np.float64:
-            log(
-                "  -> resampler upcasts labels to float64; run_cv_experiment casts y to "
-                "int64 before fit, and sklearn estimators encode labels internally, so this is safe."
-            )
+    except Exception as exc:  # noqa: BLE001 - fatal: meta only, exit 1
+        for ln in [ln for ln in traceback.format_exc().splitlines() if ln.strip()][-5:]:
+            log(f"    {ln}")
+        failures.append({"stage": "cv_suite", "error": str(exc)})
+        meta = base_meta(args, raw, clean, n_duplicates, null_count, n_rows_used, X, y_arr, t0, failures)
+        meta_path = output_dir / "experiment_meta.json"
+        meta_path.write_text(json.dumps(meta, indent=2))
+        log(f"CV suite failed; wrote meta only to {meta_path}. Exit 1.")
+        return 1
+    log(f"Suite done: {len(results)} model x mode combos in {round(time.perf_counter() - t0, 1)}s")
 
-    # 4. Per-(model, mode) CV via compare_models; failures are reported, not swallowed.
-    summary_parts: list[pd.DataFrame] = []
-    results: dict[str, dict] = {}
-    failures: list[dict] = []
-    for model in args.model_list:
-        for mode in args.mode_list:
-            key = f"{model}__{mode}"
-            log(f"Running {key} ({args.n_splits}-fold) ...")
-            try:
-                part_summary, part_results = compare_models(
-                    X,
-                    y,
-                    models=[model],
-                    resampling_modes=[mode],
-                    n_splits=args.n_splits,
-                    random_state=args.random_state,
-                    n_jobs=args.n_jobs,
-                    amounts=amounts,
-                    kmeans_smote_kwargs=kmeans_kwargs,
-                    enn_kwargs=enn_kwargs,
-                )
-            except Exception as exc:  # noqa: BLE001 - report and continue
-                log(f"ERROR {key} failed: {exc}")
-                tb_lines = [ln for ln in traceback.format_exc().splitlines() if ln.strip()]
-                for ln in tb_lines[-5:]:
-                    log(f"    {ln}")
-                failures.append({"model_key": key, "error": str(exc)})
-                continue
-            summary_parts.append(part_summary)
-            results.update(part_results)
-            log(f"  done: pr_auc={part_results[key]['oof_summary']['pr_auc']:.4f}")
-
-    summary = (
-        pd.concat(summary_parts, ignore_index=True)
-        .sort_values("pr_auc", ascending=False, kind="stable")
-        .reset_index(drop=True)
-    )
-
-    # 5. Artifacts.
-    runtime_seconds = round(time.perf_counter() - t0, 2)
-
-    meta = {
-        "cli": {k: v for k, v in vars(args).items() if not k.endswith("_list")},
-        "dataset": {
-            "raw_rows": int(len(raw)),
-            "clean_rows": int(len(clean)),
-            "duplicates_removed": int(n_duplicates),
-            "null_count": null_count,
-            "n_rows_used": int(n_rows_used),
-            "n_features": int(X.shape[1]),
-            "fraud_count": int(np.asarray(y).sum()),
-            "fraud_rate": float(np.asarray(y).mean()),
-        },
-        "feature_columns": list(X.columns),
-        "runtime_seconds": runtime_seconds,
-        "versions": installed_versions(),
-        "failures": failures,
-    }
-    meta_path = output_dir / "experiment_meta.json"
-    meta_path.write_text(json.dumps(meta, indent=2))
-    log(f"Wrote {meta_path}")
-
-    # model_comparison.csv: summary enriched with per-fold mean/std.
+    # 6. model_comparison.csv: suite summary + fold mean/std + business-cost
+    #    optimal threshold recomputed on OOF probs (notebook-compatible cols).
+    summary = summary.copy()
     summary["model_key"] = summary["model_name"] + "__" + summary["resampling"]
     for metric in ("roc_auc", "pr_auc", "precision", "recall", "f1"):
         for key, res in results.items():
             fm = res["fold_metrics"]
             summary.loc[summary["model_key"] == key, f"{metric}_fold_mean"] = float(fm[metric].mean())
             summary.loc[summary["model_key"] == key, f"{metric}_fold_std"] = float(fm[metric].std(ddof=0))
+    opt_thresholds, opt_costs = [], []
+    for key in summary["model_key"]:
+        _, best = business_cost_curve(
+            y_arr, results[key]["oof_prob"], fp_cost=FP_COST, fn_cost=FN_COST, amounts=amounts
+        )
+        opt_thresholds.append(float(best["threshold"]))
+        opt_costs.append(float(best["total_cost"]))
+    summary["optimal_threshold"] = opt_thresholds
+    summary["total_cost"] = opt_costs
     comparison_path = output_dir / "model_comparison.csv"
     summary.to_csv(comparison_path, index=False)
     log(f"Wrote {comparison_path} ({len(summary)} rows)")
 
-    # fold_metrics.csv
+    # 7. fold_metrics.csv (per-fold rows; threshold/brier included).
     fold_rows = []
     for key, res in results.items():
-        model_name, mode = key.split("__")
         fm = res["fold_metrics"]
         fold_rows.append(
             pd.DataFrame(
                 {
                     "model_key": key,
-                    "model_name": model_name,
-                    "resampling": mode,
+                    "model_name": res["model_name"],
+                    "resampling": res["resampling"],
                     "fold": fm["fold"],
                     "n_val": fm["n_val"],
-                    "roc_auc": fm["roc_auc"],
-                    "pr_auc": fm["pr_auc"],
+                    "threshold": fm["threshold"],
                     "precision": fm["precision"],
                     "recall": fm["recall"],
                     "f1": fm["f1"],
+                    "roc_auc": fm["roc_auc"],
+                    "pr_auc": fm["pr_auc"],
+                    "brier": fm["brier"],
                 }
             )
         )
-    fold_metrics = pd.concat(fold_rows, ignore_index=True) if fold_rows else pd.DataFrame()
+    fold_metrics = pd.concat(fold_rows, ignore_index=True)
     fold_path = output_dir / "fold_metrics.csv"
     fold_metrics.to_csv(fold_path, index=False)
     log(f"Wrote {fold_path} ({len(fold_metrics)} rows)")
 
-    # pr_curves.csv (downsampled, endpoints preserved)
-    y_arr = np.asarray(y)
+    # 8. pr_curves.csv (downsampled, endpoints preserved).
     curve_frames = []
     for key, res in results.items():
         curve = pr_curve_points(y_arr, res["oof_prob"], drop_intermediate=True)
@@ -402,7 +442,7 @@ def main(argv=None) -> int:
         pd.DataFrame(columns=["model_key", "threshold", "precision", "recall"]).to_csv(pr_path, index=False)
     log(f"Wrote {pr_path}")
 
-    # threshold_grids.csv (shared grid: fine low end + uniform mid/high)
+    # 9. threshold_grids.csv (shared grid: fine low end + uniform mid/high).
     shared_grid = np.unique(
         np.concatenate([np.geomspace(1e-4, 0.05, 80), np.linspace(0.0, 1.0, 201)])
     )
@@ -420,8 +460,251 @@ def main(argv=None) -> int:
         pd.DataFrame(columns=empty_cols).to_csv(grid_path, index=False)
     log(f"Wrote {grid_path} ({len(shared_grid)} shared thresholds)")
 
-    log(f"Finished in {runtime_seconds}s. Failures: {len(failures)}")
-    return 0 if not failures else 1
+    # 10. temporal_comparison.csv: per-model out-of-time train/test comparison.
+    # Threshold is chosen on the train side (business cost, amounts) and
+    # applied unchanged to the test side; test cost uses the payments model.
+    temporal_section = None
+    if train_idx is not None and not args.skip_temporal:
+        rows = []
+        for model in args.model_list:
+            try:
+                pipe = build_estimator_pipeline(
+                    model,
+                    list(X.columns),
+                    resampling="none",
+                    random_state=args.random_state,
+                    n_jobs=args.n_jobs,
+                    y_train=y_arr[train_idx],
+                )
+                X_tr, y_tr = X.iloc[train_idx], y_arr[train_idx]
+                X_te, y_te = X.iloc[test_idx], y_arr[test_idx]
+                pipe.fit(X_tr, y_tr)
+                p_tr = pipe.predict_proba(X_tr)[:, 1]
+                p_te = pipe.predict_proba(X_te)[:, 1]
+                _, best_tr = business_cost_curve(
+                    y_tr, p_tr, fp_cost=FP_COST, fn_cost=FN_COST, amounts=amounts[train_idx]
+                )
+                thr = float(best_tr["threshold"])
+                tm = evaluate_at_threshold(y_tr, p_tr, threshold=thr)
+                em = evaluate_at_threshold(y_te, p_te, threshold=thr)
+                _, pay = payments_cost_curve(
+                    y_te,
+                    p_te,
+                    amounts[test_idx],
+                    review_cost=args.review_cost,
+                    chargeback_fee=args.chargeback_fee,
+                    decline_cost=args.decline_cost,
+                    period_days=1.0,
+                    thresholds=[thr],
+                )
+                rows.append(
+                    {
+                        "model_name": model,
+                        "resampling": "none",
+                        "n_train": int(len(train_idx)),
+                        "n_test": int(len(test_idx)),
+                        "threshold": thr,
+                        "train_precision": tm["precision"],
+                        "train_recall": tm["recall"],
+                        "train_f1": tm["f1"],
+                        "train_total_cost": float(best_tr["total_cost"]),
+                        "test_precision": em["precision"],
+                        "test_recall": em["recall"],
+                        "test_f1": em["f1"],
+                        "test_roc_auc": em["roc_auc"],
+                        "test_pr_auc": em["pr_auc"],
+                        "test_total_cost": float(pay["total_cost"]),
+                        "test_net_benefit": float(pay["net_benefit"]),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - record and continue
+                failures.append({"stage": "temporal", "model_key": model, "error": str(exc)})
+                log(f"ERROR temporal {model} failed: {exc}")
+        if rows:
+            temporal_path = output_dir / "temporal_comparison.csv"
+            pd.DataFrame(rows).to_csv(temporal_path, index=False)
+            log(f"Wrote {temporal_path} ({len(rows)} rows)")
+        temporal_section = {
+            "cutoff_hours": args.temporal_cutoff_hours,
+            "cutoff_seconds": cutoff_seconds,
+            "n_train": int(len(train_idx)),
+            "n_test": int(len(test_idx)),
+            "policy": (
+                "threshold chosen on train side via business_cost_curve (amounts), "
+                "applied unchanged to test side"
+            ),
+            "test_cost_model": {
+                "review_cost": args.review_cost,
+                "chargeback_fee": args.chargeback_fee,
+                "decline_cost": args.decline_cost,
+                "period_days": 1.0,
+            },
+        }
+
+    # 11. calibration_curves.csv: raw / sigmoid / isotonic reliability tables
+    # on the test side. The whole ImbPipeline is passed to the calibrator so
+    # scaling stays inside the fit (leak-free).
+    calibration_section = None
+    brier_by_key: dict[str, float] = {}
+    if train_idx is not None and not args.skip_calibration:
+        cal_frames = []
+        for model in args.model_list:
+            try:
+                pipe = build_estimator_pipeline(
+                    model,
+                    list(X.columns),
+                    resampling="none",
+                    random_state=args.random_state,
+                    n_jobs=args.n_jobs,
+                    y_train=y_arr[train_idx],
+                )
+                X_tr, y_tr = X.iloc[train_idx], y_arr[train_idx]
+                X_te, y_te = X.iloc[test_idx], y_arr[test_idx]
+                pipe.fit(X_tr, y_tr)
+                variants = {
+                    "raw": pipe.predict_proba(X_te)[:, 1],
+                    "sigmoid": fit_and_predict_calibrated(
+                        pipe, X_tr, y_tr, X_te, method="sigmoid", cv=args.calibration_cv
+                    ),
+                    "isotonic": fit_and_predict_calibrated(
+                        pipe, X_tr, y_tr, X_te, method="isotonic", cv=args.calibration_cv
+                    ),
+                }
+                for method, probs in variants.items():
+                    brier, table = calibration_summary(y_te, probs)
+                    brier_by_key[f"{model}__{method}"] = float(brier)
+                    table.insert(0, "method", method)
+                    table.insert(0, "model_name", model)
+                    cal_frames.append(table)
+            except Exception as exc:  # noqa: BLE001 - record and continue
+                failures.append({"stage": "calibration", "model_key": model, "error": str(exc)})
+                log(f"ERROR calibration {model} failed: {exc}")
+        if cal_frames:
+            cal_path = output_dir / "calibration_curves.csv"
+            pd.concat(cal_frames, ignore_index=True).to_csv(cal_path, index=False)
+            log(f"Wrote {cal_path} ({len(cal_frames)} tables)")
+        calibration_section = {
+            "cv": args.calibration_cv,
+            "side": "test (out-of-time)",
+            "brier": brier_by_key,
+        }
+
+    # 12. feature_importance.csv: native TreeSHAP for xgboost variants only.
+    shap_section = {
+        "caveat": SHAP_CAVEAT,
+        "max_rows": args.shap_max_rows,
+        "models": [],
+        "status": "skipped",
+    }
+    xgb_models = [m for m in args.model_list if m.startswith("xgboost")]
+    if xgb_models and not args.skip_shap:
+        imp_frames = []
+        for model in xgb_models:
+            try:
+                pipe = build_estimator_pipeline(
+                    model,
+                    list(X.columns),
+                    resampling="none",
+                    random_state=args.random_state,
+                    n_jobs=args.n_jobs,
+                    y_train=y_arr,
+                )
+                pipe.fit(X, y_arr)
+                X_t = pipe.named_steps["preprocess"].transform(X)
+                imp = compute_xgb_treeshap(
+                    pipe.named_steps["model"],
+                    X_t,
+                    list(X.columns),
+                    max_rows=args.shap_max_rows,
+                    random_state=args.random_state,
+                )
+                imp.insert(0, "model_name", model)
+                imp_frames.append(imp)
+                shap_section["models"].append(model)
+            except Exception as exc:  # noqa: BLE001 - record and continue
+                failures.append({"stage": "shap", "model_key": model, "error": str(exc)})
+                log(f"ERROR shap {model} failed: {exc}")
+        if imp_frames:
+            imp_path = output_dir / "feature_importance.csv"
+            pd.concat(imp_frames, ignore_index=True).to_csv(imp_path, index=False)
+            log(f"Wrote {imp_path} ({len(imp_frames)} models)")
+            shap_section["status"] = "done"
+    elif args.skip_shap:
+        shap_section["status"] = "skipped (--skip-shap)"
+    elif not xgb_models:
+        shap_section["status"] = "no xgboost models selected"
+
+    # 13. drift_report.csv on the FULL engineered frame around the cutoff.
+    drift_section = None
+    if not args.skip_drift:
+        drift_cols = ["Amount", "TimeOfDay"] + [f"V{i}" for i in range(1, 29)]
+        ref_mask = raw_time_full < cutoff_seconds
+        cur_mask = raw_time_full >= cutoff_seconds
+        try:
+            drift = compute_drift_report(eng[ref_mask], eng[cur_mask], drift_cols, n_bins=DRIFT_N_BINS)
+            drift_path = output_dir / "drift_report.csv"
+            drift.to_csv(drift_path, index=False)
+            log(f"Wrote {drift_path} ({len(drift)} columns)")
+            drift_section = {
+                "cutoff_hours": args.temporal_cutoff_hours,
+                "reference": "raw_time < cutoff",
+                "current": "raw_time >= cutoff",
+                "n_reference": int(ref_mask.sum()),
+                "n_current": int(cur_mask.sum()),
+                "n_bins": DRIFT_N_BINS,
+                "psi_thresholds": PSI_THRESHOLDS,
+                "status_counts": {
+                    s: int((drift["status"] == s).sum())
+                    for s in ("stable", "moderate", "significant")
+                },
+            }
+        except ValueError as exc:  # noqa: BLE001 - record and continue
+            failures.append({"stage": "drift", "error": str(exc)})
+            log(f"ERROR drift failed: {exc}")
+
+    # 14. oos_thresholds.csv: threshold transfer across folds of the suite.
+    oos_section: dict[str, dict] = {}
+    try:
+        oos_frames = []
+        for key, res in results.items():
+            per_fold, agg = evaluate_oof_threshold_transfer(
+                y_arr,
+                res["oof_prob"],
+                res["fold_ids"],
+                amounts=amounts,
+                fp_cost=FP_COST,
+                fn_cost=FN_COST,
+                review_cost=args.review_cost,
+                chargeback_fee=args.chargeback_fee,
+                decline_cost=args.decline_cost,
+            )
+            per_fold.insert(0, "model_key", key)
+            oos_frames.append(per_fold)
+            oos_section[key] = agg
+        oos_path = output_dir / "oos_thresholds.csv"
+        pd.concat(oos_frames, ignore_index=True).to_csv(oos_path, index=False)
+        log(f"Wrote {oos_path} ({len(oos_frames)} models)")
+    except Exception as exc:  # noqa: BLE001 - record and continue
+        failures.append({"stage": "oos_thresholds", "error": str(exc)})
+        log(f"ERROR oos_thresholds failed: {exc}")
+
+    # 15. experiment_meta.json: base + Tier 2 sections + per-model timings.
+    meta = base_meta(args, raw, clean, n_duplicates, null_count, n_rows_used, X, y_arr, t0, failures)
+    meta["per_model_seconds"] = {k: round(res["elapsed_seconds"], 2) for k, res in results.items()}
+    meta["oos_thresholds"] = oos_section
+    meta["shap"] = shap_section
+    if temporal_section is not None:
+        meta["temporal"] = temporal_section
+    if calibration_section is not None:
+        meta["calibration"] = calibration_section
+    if drift_section is not None:
+        meta["drift"] = drift_section
+    meta_path = output_dir / "experiment_meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2))
+    log(f"Wrote {meta_path}")
+
+    log(f"Finished in {meta['runtime_seconds']}s. Failures: {len(failures)}")
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

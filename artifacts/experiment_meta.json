@@ -12,7 +12,17 @@
     "kmeans_clusters": 20,
     "cluster_balance_threshold": 0.005,
     "sample_rows": null,
-    "quick": false
+    "quick": false,
+    "temporal_cutoff_hours": 36.0,
+    "review_cost": 10.0,
+    "chargeback_fee": 20.0,
+    "decline_cost": 5.0,
+    "shap_max_rows": 2000,
+    "skip_temporal": false,
+    "skip_calibration": false,
+    "skip_shap": false,
+    "skip_drift": false,
+    "calibration_cv": 3
   },
   "dataset": {
     "raw_rows": 284807,
@@ -58,7 +68,7 @@
     "TimeSin",
     "TimeCos"
   ],
-  "runtime_seconds": 2028.8,
+  "runtime_seconds": 1257.45,
   "versions": {
     "python": "3.15.3",
     "pandas": "3.1.2",
@@ -67,5 +77,216 @@
     "imbalanced-learn": "0.14.2",
     "xgboost": "3.4.1"
   },
-  "failures": []
+  "failures": [],
+  "per_model_seconds": {
+    "amount_only_lr__none": 0.88,
+    "amount_only_lr__k_smoteenn": 0.87,
+    "decision_tree__none": 66.89,
+    "decision_tree__k_smoteenn": 117.57,
+    "logistic_regression__none": 2.11,
+    "logistic_regression__k_smoteenn": 4.39,
+    "logistic_regression_balanced__none": 3.74,
+    "logistic_regression_balanced__k_smoteenn": 5.04,
+    "random_forest__none": 190.85,
+    "random_forest__k_smoteenn": 250.15,
+    "xgboost__none": 8.01,
+    "xgboost__k_smoteenn": 12.66,
+    "xgboost_weighted__none": 8.01,
+    "xgboost_weighted__k_smoteenn": 12.76
+  },
+  "oos_thresholds": {
+    "amount_only_lr__none": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.0,
+      "mean_recall": 0.0,
+      "mean_f1": 0.0,
+      "total_cost": 68066.39,
+      "net_benefit": -15.0
+    },
+    "amount_only_lr__k_smoteenn": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.0,
+      "mean_recall": 0.0,
+      "mean_f1": 0.0,
+      "total_cost": 68066.39,
+      "net_benefit": -15.0
+    },
+    "decision_tree__none": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.7542735342761671,
+      "mean_recall": 0.7610750279955207,
+      "mean_f1": 0.7567100189033849,
+      "total_cost": 26045.15,
+      "net_benefit": 42006.240000000005
+    },
+    "decision_tree__k_smoteenn": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.8699521206634916,
+      "mean_recall": 0.7251287793952967,
+      "mean_f1": 0.7878267831521024,
+      "total_cost": 28843.64,
+      "net_benefit": 39207.75
+    },
+    "logistic_regression__none": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.6649615556475871,
+      "mean_recall": 0.8202015677491602,
+      "mean_f1": 0.7340694156691427,
+      "total_cost": 24211.25,
+      "net_benefit": 43840.14
+    },
+    "logistic_regression__k_smoteenn": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.6006037406190569,
+      "mean_recall": 0.6510414333706607,
+      "mean_f1": 0.5602229058538141,
+      "total_cost": 41371.56,
+      "net_benefit": 26679.829999999998
+    },
+    "logistic_regression_balanced__none": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.8111831875050172,
+      "mean_recall": 0.7737066069428893,
+      "mean_f1": 0.7910156798472917,
+      "total_cost": 22761.17,
+      "net_benefit": 45290.22
+    },
+    "logistic_regression_balanced__k_smoteenn": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.5386283271659991,
+      "mean_recall": 0.6341769316909295,
+      "mean_f1": 0.4971973230478016,
+      "total_cost": 45160.35,
+      "net_benefit": 22891.039999999997
+    },
+    "random_forest__none": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.8724054116427828,
+      "mean_recall": 0.8160582306830907,
+      "mean_f1": 0.8422576627005522,
+      "total_cost": 21005.67,
+      "net_benefit": 47045.72
+    },
+    "random_forest__k_smoteenn": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.8845579235366119,
+      "mean_recall": 0.8012094064949608,
+      "mean_f1": 0.8398367986826598,
+      "total_cost": 21680.03,
+      "net_benefit": 46371.36
+    },
+    "xgboost__none": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.8582596336631905,
+      "mean_recall": 0.7589697648376259,
+      "mean_f1": 0.8051631255087864,
+      "total_cost": 26628.170000000002,
+      "net_benefit": 41423.22
+    },
+    "xgboost__k_smoteenn": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.8172165772274228,
+      "mean_recall": 0.8159238521836507,
+      "mean_f1": 0.8130009470685831,
+      "total_cost": 22138.75,
+      "net_benefit": 45912.64
+    },
+    "xgboost_weighted__none": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.8983047131896237,
+      "mean_recall": 0.8139081746920492,
+      "mean_f1": 0.8537933571444262,
+      "total_cost": 21125.410000000003,
+      "net_benefit": 46925.979999999996
+    },
+    "xgboost_weighted__k_smoteenn": {
+      "cost_model": "payments",
+      "n_folds": 5,
+      "mean_precision": 0.7953341232910603,
+      "mean_recall": 0.7990145576707726,
+      "mean_f1": 0.7921800419400076,
+      "total_cost": 24777.600000000002,
+      "net_benefit": 43273.78999999999
+    }
+  },
+  "shap": {
+    "caveat": "V1-V28 are anonymized PCA components; TreeSHAP attributions are diagnostic only and must not be used as customer-facing adverse-action reasons.",
+    "max_rows": 2000,
+    "models": [
+      "xgboost",
+      "xgboost_weighted"
+    ],
+    "status": "done"
+  },
+  "temporal": {
+    "cutoff_hours": 36.0,
+    "cutoff_seconds": 129600.0,
+    "n_train": 191528,
+    "n_test": 92198,
+    "policy": "threshold chosen on train side via business_cost_curve (amounts), applied unchanged to test side",
+    "test_cost_model": {
+      "review_cost": 10.0,
+      "chargeback_fee": 20.0,
+      "decline_cost": 5.0,
+      "period_days": 1.0
+    }
+  },
+  "calibration": {
+    "cv": 3,
+    "side": "test (out-of-time)",
+    "brier": {
+      "amount_only_lr__raw": 0.0012358488244296687,
+      "amount_only_lr__sigmoid": 0.001237432036202506,
+      "amount_only_lr__isotonic": 0.0012351918385468956,
+      "decision_tree__raw": 0.0009436213366884314,
+      "decision_tree__sigmoid": 0.0010545310322107415,
+      "decision_tree__isotonic": 0.0010519263070780142,
+      "logistic_regression__raw": 0.0005953413512241774,
+      "logistic_regression__sigmoid": 0.000686478088273908,
+      "logistic_regression__isotonic": 0.0006109002131937273,
+      "logistic_regression_balanced__raw": 0.04626306270741734,
+      "logistic_regression_balanced__sigmoid": 0.00045398496154818336,
+      "logistic_regression_balanced__isotonic": 0.00046893537670322376,
+      "random_forest__raw": 0.0004080950779843381,
+      "random_forest__sigmoid": 0.0008130442982856055,
+      "random_forest__isotonic": 0.0005090866633208301,
+      "xgboost__raw": 0.000503098540275998,
+      "xgboost__sigmoid": 0.0012353088677882654,
+      "xgboost__isotonic": 0.0012353319832477255,
+      "xgboost_weighted__raw": 0.00038260782285952274,
+      "xgboost_weighted__sigmoid": 0.0003579980924688632,
+      "xgboost_weighted__isotonic": 0.00035740290095904824
+    }
+  },
+  "drift": {
+    "cutoff_hours": 36.0,
+    "reference": "raw_time < cutoff",
+    "current": "raw_time >= cutoff",
+    "n_reference": 191528,
+    "n_current": 92198,
+    "n_bins": 10,
+    "psi_thresholds": {
+      "stable": "<0.10",
+      "moderate": "0.10-0.25",
+      "significant": ">=0.25"
+    },
+    "status_counts": {
+      "stable": 15,
+      "moderate": 9,
+      "significant": 6
+    }
+  }
 }

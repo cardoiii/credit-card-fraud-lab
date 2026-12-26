@@ -1,9 +1,18 @@
 """Static README figures generated from committed artifacts only.
 
-Reads ``artifacts/*.csv`` and ``artifacts/*.json``, writes PNGs into
-``artifacts/figures/``. The raw CSV is never loaded and no model is
-retrained -- every pixel comes from the committed experiment outputs in
-``artifacts/`` (produced once by ``scripts/run_experiments.py``).
+Reads ``artifacts/*.csv`` and ``artifacts/*.json``, writes six PNGs into
+``artifacts/figures/``:
+
+- ``eda_overview.png``      fraud rate by relative hour + amount distribution
+- ``model_comparison.png``  OOF PR-AUC for all 14 CV runs (7 models x modes)
+- ``pr_curves.png``         precision-recall curves for the headline models
+- ``payments_pnl_curve.png`` Payments P&L net benefit vs decision threshold
+- ``temporal_vs_cv.png``    stratified CV PR-AUC vs out-of-time split PR-AUC
+- ``drift_psi.png``         top-15 PSI features, train vs test window
+
+The raw CSV is never loaded and no model is retrained -- every pixel comes
+from the committed experiment outputs in ``artifacts/`` (produced once by
+``scripts/run_experiments.py``).
 
 Run with:  uv run python scripts/generate_readme_plots.py
 """
@@ -25,8 +34,15 @@ ROOT = Path(__file__).resolve().parent.parent
 ARTIFACT_DIR = ROOT / "artifacts"
 FIGURE_DIR = ARTIFACT_DIR / "figures"
 
-# Mirrors the ``metrics.business_cost_curve`` default (amount-weighted mode).
-FP_COST = 10.0
+# Payments P&L cost model (mirrors the marimo notebook Tab 3 and
+# ``metrics.payments_cost_curve``): missed fraud costs its amount plus a
+# $20 chargeback fee; every alert costs $10 to review; false declines $5.
+REVIEW_COST = 10.0
+CHARGEBACK_FEE = 20.0
+DECLINE_COST = 5.0
+
+# Drift status palette (mirrors the notebook's Tab 5 colors).
+STATUS_COLORS = {"stable": "#27ae60", "moderate": "#f39c12", "significant": "#c0392b"}
 
 plt.rcParams.update(
     {
@@ -45,6 +61,8 @@ def load_artifacts() -> dict:
         "comparison": pd.read_csv(ARTIFACT_DIR / "model_comparison.csv"),
         "curves": pd.read_csv(ARTIFACT_DIR / "pr_curves.csv"),
         "grids": pd.read_csv(ARTIFACT_DIR / "threshold_grids.csv"),
+        "temporal": pd.read_csv(ARTIFACT_DIR / "temporal_comparison.csv"),
+        "drift": pd.read_csv(ARTIFACT_DIR / "drift_report.csv"),
     }
 
 
@@ -56,7 +74,11 @@ def _save(fig: plt.Figure, name: str) -> None:
 
 
 def eda_overview(edata: dict) -> None:
-    """Fraud rate by hour + log-binned amount distribution (Legit vs Fraud)."""
+    """Fraud rate by relative hour + log-binned amount distribution.
+
+    ``Time`` is elapsed seconds since the first transaction, so the hour bins
+    are *relative* hours (Time % 86400 // 3600), not verified wall-clock time.
+    """
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.0, 4.2), constrained_layout=True)
 
     hours = np.arange(24)
@@ -68,9 +90,10 @@ def eda_overview(edata: dict) -> None:
         edata["fraud_rate"] * 100, ls="--", color="gray", lw=1,
         label=f"overall ({edata['fraud_rate'] * 100:.2f}%)",
     )
-    ax1.set_xlabel("Hour of day")
+    ax1.set_xlabel("Relative hour of day (mod 24h cycle)")
     ax1.set_ylabel("Fraud rate (%)")
-    ax1.set_title("Fraud rate by hour of day")
+    ax1.set_title("Fraud rate by relative hour (mod 24h cycle)\n"
+                  "(elapsed time since tx #1 — not wall-clock)")
     ax1.legend()
 
     hist = edata["amount_log_histogram"]
@@ -90,41 +113,80 @@ def eda_overview(edata: dict) -> None:
 
 
 def model_comparison(comparison: pd.DataFrame) -> None:
-    """OOF PR-AUC per model, baseline vs K-SMOTEENN, with ±1 fold std."""
-    order = [m for m in ("logistic_regression", "decision_tree",
-                         "random_forest", "xgboost")]
-    width = 0.38
-    fig, ax = plt.subplots(figsize=(9.0, 4.5), constrained_layout=True)
-    x = np.arange(len(order))
-    for offset, mode, color in ((-width / 2, "none", "#4c72b0"),
-                                (width / 2, "k_smoteenn", "#dd8452")):
-        vals, errs = [], []
-        for model in order:
-            row = comparison[(comparison["model_name"] == model)
-                             & (comparison["resampling"] == mode)]
-            vals.append(float(row["pr_auc"].iloc[0]))
-            errs.append(float(row["pr_auc_fold_std"].iloc[0]))
-        ax.bar(x + offset, vals, width, yerr=errs, capsize=4,
-               label=mode, color=color, alpha=0.85)
-    ax.set_xticks(x, [m.replace("_", "\n") for m in order])
-    ax.set_ylabel("OOF PR-AUC")
-    ax.set_title("OOF PR-AUC by model and resampling (bars show ±1 fold std)")
-    ax.legend()
+    """OOF PR-AUC for all 14 CV runs, with ±1 fold std.
+
+    ``amount_only_lr`` (Amount as the only feature) is the baseline: it skips
+    resampling entirely, so its k_smoteenn run reproduces the none run.
+    """
+    df = comparison.sort_values("pr_auc", kind="stable").reset_index(drop=True)
+    is_baseline = df["model_key"].str.startswith("amount_only_lr")
+    colors = np.where(
+        is_baseline, "#9e9e9e",
+        df["resampling"].map({"none": "#4c72b0", "k_smoteenn": "#dd8452"}),
+    )
+
+    fig, ax = plt.subplots(figsize=(9.5, 6.0), constrained_layout=True)
+    y = np.arange(len(df))
+    ax.barh(y, df["pr_auc"], color=colors, alpha=0.85,
+            hatch=["///" if b else "" for b in is_baseline])
+    ax.errorbar(df["pr_auc"], y, xerr=df["pr_auc_fold_std"],
+                fmt="none", ecolor="black", elinewidth=0.8, capsize=3)
+    for yi, v in zip(y, df["pr_auc"]):
+        ax.text(v + 0.012, yi, f"{v:.4f}", va="center", fontsize=8)
+
+    labels = [
+        f"{name} · {res}{'  [baseline]' if base else ''}"
+        for name, res, base in zip(df["model_name"], df["resampling"], is_baseline)
+    ]
+    ax.set_yticks(y, labels, fontsize=8)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 0.95)
+    ax.set_xlabel("OOF PR-AUC (±1 fold std)")
+    ax.set_title("OOF PR-AUC — all 14 CV runs (7 models × 2 resampling modes)")
+
+    from matplotlib.patches import Patch
+    ax.legend(
+        handles=[
+            Patch(color="#4c72b0", label="no resampling"),
+            Patch(color="#dd8452", label="K-SMOTEENN"),
+            Patch(color="#9e9e9e", hatch="///",
+                  label="amount-only baseline (resampling skipped)"),
+        ],
+        fontsize=8, loc="lower right",
+    )
+    ax.text(
+        0.0, -0.045,
+        "amount_only_lr ignores the resampling mode — its k_smoteenn run is a "
+        "duplicate of none (identical OOF predictions), PR-AUC ≈ 0.002.",
+        transform=ax.transAxes, fontsize=8, color="gray",
+    )
     _save(fig, "model_comparison.png")
 
 
-def pr_curves(curves: pd.DataFrame, comparison: pd.DataFrame,
-              fraud_rate: float) -> None:
-    """Classic precision-recall curves for the top models + LR baseline.
+def pr_curves(curves: pd.DataFrame, fraud_rate: float) -> None:
+    """Precision-recall curves for the headline models + no-skill line.
 
-    The ``threshold``-less anchor row (precision 1.0, recall 0.0) starts each
-    curve; x is padded to 1.02 so recall = 1.0 is not clipped.
+    x is padded to 1.02 so recall = 1.0 is not clipped.
     """
-    keys = comparison["model_key"].head(4).tolist() + ["logistic_regression__none"]
-    fig, ax = plt.subplots(figsize=(9.0, 4.5), constrained_layout=True)
+    keys = [
+        "xgboost_weighted__none",
+        "random_forest__none",
+        "xgboost__k_smoteenn",
+        "logistic_regression_balanced__none",
+        "amount_only_lr__none",
+    ]
+    palette = {
+        "xgboost_weighted__none": "#1f77b4",
+        "random_forest__none": "#ff7f0e",
+        "xgboost__k_smoteenn": "#2ca02c",
+        "logistic_regression_balanced__none": "#9467bd",
+        "amount_only_lr__none": "#7f7f7f",
+    }
+    fig, ax = plt.subplots(figsize=(9.0, 4.8), constrained_layout=True)
     for key in keys:
         curve = curves[curves["model_key"] == key].sort_values("recall")
-        ax.plot(curve["recall"], curve["precision"], lw=2, label=key)
+        ax.plot(curve["recall"], curve["precision"], lw=2,
+                color=palette[key], label=key)
     ax.axhline(fraud_rate, ls="--", color="gray", lw=1.2,
                label=f"no-skill baseline ({fraud_rate:.4f})")
     ax.set_xlabel("Recall")
@@ -136,46 +198,128 @@ def pr_curves(curves: pd.DataFrame, comparison: pd.DataFrame,
     _save(fig, "pr_curves.png")
 
 
-def cost_curve_rf(grids: pd.DataFrame) -> None:
-    """Business cost vs decision threshold for Random Forest (no resampling).
+def payments_pnl_curve(grids: pd.DataFrame) -> None:
+    """Payments P&L net benefit vs decision threshold for the top models.
 
-    Cost = missed-fraud dollars + $10 per false alert (amount-weighted mode,
-    matching ``metrics.business_cost_curve``). The t = 0 row flags every
-    transaction and costs millions, so the y-axis is bounded and the spike is
-    annotated as off-scale rather than crushing the readable region.
+    Mirrors the notebook Tab 3 / ``metrics.payments_cost_curve``:
+    ``net = (fraud $ + fraud_count × $20) − [missed-fraud $ + missed × $20
+    + alerts × $10 review + false declines × $5]``. The t = 0 row flags every
+    transaction (net ≈ −$4.2M), so the y-axis is bounded and the spike is
+    annotated as off-scale. Grids are threshold-sorted, so the first argmax
+    wins ties with the lowest threshold (same convention as the notebook).
     """
-    rows = (grids[grids["model_key"] == "random_forest__none"]
-            .sort_values("threshold").reset_index(drop=True))
-    thr = rows["threshold"].to_numpy()
-    cost = rows["fn_amount_sum"].to_numpy() + rows["fp"].to_numpy() * FP_COST
+    keys = ["xgboost_weighted__none", "random_forest__none"]
+    palette = {"xgboost_weighted__none": "#1f77b4", "random_forest__none": "#ff7f0e"}
 
-    fig, ax = plt.subplots(figsize=(9.0, 4.2), constrained_layout=True)
-    ax.plot(thr, cost, lw=2, color="#4c72b0")
+    fig, ax = plt.subplots(figsize=(9.0, 4.6), constrained_layout=True)
+    max_net = 0.0
+    miss_all_net = None
+    for key in keys:
+        g = (grids[grids["model_key"] == key]
+             .sort_values("threshold").reset_index(drop=True))
+        baseline = float((g["tp_amount_sum"] + g["fn_amount_sum"]).iloc[0]
+                         + (g["tp"] + g["fn"]).iloc[0] * CHARGEBACK_FEE)
+        alerts = g["tp"] + g["fp"]
+        total = ((g["fn_amount_sum"] + g["fn"] * CHARGEBACK_FEE)
+                 + alerts * REVIEW_COST + g["fp"] * DECLINE_COST)
+        net = baseline - total
 
-    # Grid is threshold-sorted, so the first argmin wins ties with the
-    # smallest threshold (same convention as the notebook).
-    opt_idx = int(cost.argmin())
-    default_idx = int(np.argmin(np.abs(thr - 0.5)))
-    miss_idx = len(rows) - 1  # threshold 1.0 flags nothing
+        def_idx = int((g["threshold"] - 0.5).abs().argsort().iloc[0])
+        ax.plot(g["threshold"], net, lw=2, color=palette[key],
+                label=f"{key}  —  ${net.iloc[def_idx]:,.0f} net @ t = 0.50")
 
-    for idx, label, color, offset, ha in (
-        (opt_idx, "cost-optimal", "#2ca02c", (0, 12), "center"),
-        (default_idx, "default 0.50", "#dd8452", (12, -16), "left"),
-        (miss_idx, "miss-all", "#d62728", (-12, 8), "right"),
-    ):
-        ax.scatter([thr[idx]], [cost[idx]], s=45, zorder=3, color=color)
-        ax.annotate(f"{label}: ${cost[idx]:,.0f} @ t={thr[idx]:.3f}",
-                    (thr[idx], cost[idx]), textcoords="offset points",
-                    xytext=offset, ha=ha, fontsize=8)
+        opt_idx = int(net.to_numpy().argmax())
+        ax.scatter([g["threshold"].iloc[opt_idx]], [net.iloc[opt_idx]],
+                   s=50, zorder=3, color="#2ca02c")
+        # Stagger annotations: RF's optimum sits above XGB-weighted's.
+        offset = (0, 14) if key == "random_forest__none" else (0, -22)
+        ax.annotate(
+            f"optimal ${net.iloc[opt_idx]:,.0f} @ t = {g['threshold'].iloc[opt_idx]:.3f}",
+            (g["threshold"].iloc[opt_idx], net.iloc[opt_idx]),
+            textcoords="offset points", xytext=offset, ha="center", fontsize=8,
+        )
+        max_net = max(max_net, float(net.max()))
+        miss_all_net = float(net.iloc[-1])  # threshold 1.0 flags nothing
 
-    ax.set_ylim(0, cost[miss_idx] * 1.25)
-    ax.text(0.02, ax.get_ylim()[1] * 0.96,
-            f"t = 0 flags everything → ${cost[0]:,.0f} (off scale)",
-            fontsize=8, color="gray")
+    ax.axvline(0.5, color="gray", ls="-.", lw=1.0)
+    ax.axhline(0, color="gray", lw=1.0, label="miss everything → $0 net")
+    ax.set_ylim(-60_000, max_net * 1.25)
+    ax.text(0.02, 0.96,
+            f"t = 0 flags everything → ${miss_all_net:,.0f} (off scale)",
+            transform=ax.transAxes, fontsize=8, color="gray")
     ax.set_xlabel("Decision threshold")
-    ax.set_ylabel(f"Business cost ($) = missed-fraud $ + ${FP_COST:.0f} per false alert")
-    ax.set_title("Random Forest (no resampling): business cost vs threshold")
-    _save(fig, "cost_curve_rf.png")
+    ax.set_ylabel("Payments net benefit ($) — 2-day window")
+    ax.set_title("Payments P&L: net benefit vs threshold (top models)\n"
+                 "cost = missed-fraud $ + missed × $20 + alerts × $10 + declines × $5")
+    ax.legend(fontsize=8, loc="lower left")
+    _save(fig, "payments_pnl_curve.png")
+
+
+def temporal_vs_cv(comparison: pd.DataFrame, temporal: pd.DataFrame) -> None:
+    """Stratified 5-fold CV PR-AUC vs out-of-time temporal-split PR-AUC.
+
+    Both sides use ``resampling = none``; the temporal split trains on
+    0–36h and tests on 36–48h. Tree models' temporal thresholds were tuned on
+    memorized in-sample train predictions (train F1 = 1.0), so their temporal
+    numbers are optimistic — the README carries that caveat.
+    """
+    names = temporal["model_name"].tolist()
+    cv_lookup = {row["model_key"]: row["pr_auc"] for _, row in comparison.iterrows()}
+    cv_vals = [cv_lookup[f"{name}__none"] for name in names]
+    t_vals = temporal["test_pr_auc"].tolist()
+
+    fig, ax = plt.subplots(figsize=(9.5, 4.6), constrained_layout=True)
+    x = np.arange(len(names))
+    width = 0.38
+    ax.bar(x - width / 2, cv_vals, width, color="#2980b9", alpha=0.85,
+           label="Stratified 5-fold CV (OOF PR-AUC)")
+    ax.bar(x + width / 2, t_vals, width, color="#8e44ad", alpha=0.85,
+           label="Temporal test (36–48h) PR-AUC")
+    for xi, v in zip(x - width / 2, cv_vals):
+        ax.text(xi, v + 0.012, f"{v:.3f}", ha="center", fontsize=8)
+    for xi, v in zip(x + width / 2, t_vals):
+        ax.text(xi, v + 0.012, f"{v:.3f}", ha="center", fontsize=8)
+
+    n_train = int(temporal["n_train"].iloc[0])
+    n_test = int(temporal["n_test"].iloc[0])
+    ax.set_xticks(x, [n.replace("_", "\n") for n in names], fontsize=8)
+    ax.set_ylim(0, 0.95)
+    ax.set_ylabel("PR-AUC")
+    ax.set_title(
+        f"OOF PR-AUC: stratified CV vs out-of-time split\n"
+        f"(train 0–36h: {n_train:,} rows → test 36–48h: {n_test:,} rows; "
+        "resampling = none)"
+    )
+    ax.legend(fontsize=8)
+    _save(fig, "temporal_vs_cv.png")
+
+
+def drift_psi(drift: pd.DataFrame) -> None:
+    """Top-15 PSI features, train (0–36h) vs test (36–48h) window.
+
+    TimeOfDay's PSI ≈ 5.12 is split geometry, not behavioral drift: hours
+    0–12 occur twice in the 36h train window and never in the 12h test window.
+    """
+    top = drift.sort_values("psi", ascending=False).head(15).reset_index(drop=True)
+
+    fig, ax = plt.subplots(figsize=(9.0, 5.4), constrained_layout=True)
+    y = np.arange(len(top))
+    colors = top["status"].map(STATUS_COLORS)
+    ax.barh(y, top["psi"], color=colors, alpha=0.9)
+    for yi, v in zip(y, top["psi"]):
+        ax.text(v + 0.06, yi, f"{v:.2f}", va="center", fontsize=8)
+    ax.invert_yaxis()
+    ax.set_yticks(y, top["column"])
+    ax.axvline(0.10, color="#f39c12", ls="--", lw=1.2, label="0.10 — moderate")
+    ax.axvline(0.25, color="#c0392b", ls="--", lw=1.2, label="0.25 — significant")
+    ax.set_xlabel("Population Stability Index (PSI)")
+    ax.set_title(
+        "PSI by feature — top 15 (train 0–36h vs test 36–48h)\n"
+        "TimeOfDay 5.12 = split geometry: hours 0–12 occur twice in train, "
+        "never in test"
+    )
+    ax.legend(fontsize=8, loc="lower right")
+    _save(fig, "drift_psi.png")
 
 
 def main() -> None:
@@ -183,8 +327,10 @@ def main() -> None:
     a = load_artifacts()
     eda_overview(a["eda"])
     model_comparison(a["comparison"])
-    pr_curves(a["curves"], a["comparison"], a["eda"]["fraud_rate"])
-    cost_curve_rf(a["grids"])
+    pr_curves(a["curves"], a["eda"]["fraud_rate"])
+    payments_pnl_curve(a["grids"])
+    temporal_vs_cv(a["comparison"], a["temporal"])
+    drift_psi(a["drift"])
 
 
 if __name__ == "__main__":

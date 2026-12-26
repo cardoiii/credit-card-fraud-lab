@@ -13,15 +13,23 @@ import numpy as np
 import pandas as pd
 import pytest
 from imblearn.pipeline import Pipeline as ImbPipeline
-from sklearn.model_selection import StratifiedKFold
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, train_test_split
+from xgboost import XGBClassifier
 
 from credit_card_fraud_lab.modeling import (
     DEFAULT_SCALE_CANDIDATES,
+    build_estimator_pipeline,
+    build_extended_model_registry,
     build_model_registry,
     build_pipeline,
     compare_models,
+    compute_xgb_treeshap,
+    fit_and_predict_calibrated,
     make_preprocessor,
+    make_temporal_split,
     run_cv_experiment,
+    run_cv_suite_cached,
 )
 
 N_MINOR = 30
@@ -257,3 +265,207 @@ class TestCompareModels:
         assert len(summary) == 4
         pr_auc = summary["pr_auc"].to_numpy()
         assert np.all(np.diff(pr_auc) <= 0)  # sorted by pr_auc descending
+
+
+class TestExtendedRegistry:
+    def test_original_four_keys_intact(self):
+        # build_model_registry must stay at exactly 4 keys (old tests/CLI).
+        reg = build_model_registry()
+        assert set(reg) == {
+            "logistic_regression",
+            "decision_tree",
+            "random_forest",
+            "xgboost",
+        }
+
+    def test_extended_has_seven_keys_including_originals(self):
+        ext = build_extended_model_registry(random_state=42, n_jobs=1, scale_pos_weight=3.0)
+        assert set(ext) == {
+            "logistic_regression",
+            "decision_tree",
+            "random_forest",
+            "xgboost",
+            "amount_only_lr",
+            "logistic_regression_balanced",
+            "xgboost_weighted",
+        }
+        assert ext["logistic_regression_balanced"].get_params()["class_weight"] == "balanced"
+        assert ext["xgboost_weighted"].get_params()["scale_pos_weight"] == 3.0
+        p = ext["amount_only_lr"].get_params()
+        assert (p["alpha"], p["l1_ratio"], p["max_iter"]) == (1.0, 0.0, 1000)
+
+
+class TestAmountOnlyLR:
+    def test_pipeline_uses_only_amount_column(self, data):
+        X, y = data
+        pipe = build_estimator_pipeline("amount_only_lr", list(X.columns))
+        pipe.fit(X, y)
+        # imblearn Pipeline has no fit_transform; exercise the preprocess step.
+        Xt = pipe.named_steps["preprocess"].transform(X)
+        # Only Amount survives (remainder="drop"), so shape is (n_rows, 1).
+        assert Xt.shape == (len(X), 1)
+        amt = X["Amount"].to_numpy()
+        expected = (amt - amt.mean()) / amt.std(ddof=0)
+        np.testing.assert_allclose(Xt[:, 0], expected)
+
+    def test_rejects_resampling(self, data):
+        X, y = data
+        with pytest.raises(ValueError, match="amount_only_lr"):
+            build_estimator_pipeline(
+                "amount_only_lr", list(X.columns), resampling="k_smoteenn"
+            )
+
+    def test_scale_pos_weight_from_y_train(self, data):
+        X, y = data
+        pipe = build_estimator_pipeline(
+            "xgboost_weighted", list(X.columns), y_train=y.to_numpy()
+        )
+        # 90 negatives / 30 positives -> 3.0
+        assert pipe.steps[-1][1].get_params()["scale_pos_weight"] == pytest.approx(3.0)
+
+
+class TestTemporalSplit:
+    def test_splits_strictly_by_cutoff(self):
+        cutoff = 36 * 3600  # 129600
+        raw_time = np.array([0.0, 100.0, cutoff - 1, cutoff, cutoff + 1, 200000.0])
+        tr, te = make_temporal_split(raw_time, cutoff_seconds=cutoff)
+        np.testing.assert_array_equal(tr, [0, 1, 2])
+        np.testing.assert_array_equal(te, [3, 4, 5])
+        assert raw_time[tr].max() < cutoff
+        assert raw_time[te].min() >= cutoff
+
+    def test_raises_on_empty_partition(self):
+        with pytest.raises(ValueError, match="empty test"):
+            make_temporal_split(np.array([0.0, 1.0, 2.0]), cutoff_seconds=100.0)
+        with pytest.raises(ValueError, match="empty training"):
+            make_temporal_split(np.array([200.0, 300.0]), cutoff_seconds=100.0)
+
+
+class TestRunCVSuiteCached:
+    def test_resampling_once_per_fold_and_alignment(self, data, monkeypatch):
+        import credit_card_fraud_lab.modeling as m
+
+        counts = {"smote": 0, "enn": 0}
+        RealKMS, RealENN = m.KMeansSMOTE, m.EditedNearestNeighbours
+
+        class SpyKMS(RealKMS):
+            def fit_resample(self, X, y):
+                counts["smote"] += 1
+                return super().fit_resample(X, y)
+
+        class SpyENN(RealENN):
+            def fit_resample(self, X, y):
+                counts["enn"] += 1
+                return super().fit_resample(X, y)
+
+        monkeypatch.setattr(m, "KMeansSMOTE", SpyKMS)
+        monkeypatch.setattr(m, "EditedNearestNeighbours", SpyENN)
+
+        X, y = data
+        summary, results = run_cv_suite_cached(
+            X,
+            y,
+            models=("logistic_regression", "decision_tree"),
+            resampling_modes=("k_smoteenn",),
+            n_splits=5,
+            kmeans_smote_kwargs=FAST_KMSMOTE,
+            enn_kwargs={"n_neighbors": 3},
+        )
+        # Resampling fit ONCE per fold (5), NOT once per model per fold (10).
+        assert counts["smote"] == 5
+        assert counts["enn"] == 5
+
+        assert set(results) == {
+            "logistic_regression__k_smoteenn",
+            "decision_tree__k_smoteenn",
+        }
+        for res in results.values():
+            oof, fid = res["oof_prob"], res["fold_ids"]
+            assert len(oof) == len(y) and len(fid) == len(y)
+            assert np.isfinite(oof).all()
+            assert ((oof >= 0) & (oof <= 1)).all()
+            assert set(np.unique(fid)) == {0, 1, 2, 3, 4}
+            sizes = [int((fid == k).sum()) for k in range(5)]
+            assert all(s == len(y) // 5 for s in sizes)
+            fm = res["fold_metrics"]
+            assert {
+                "pr_auc", "roc_auc", "brier", "precision", "recall", "f1", "n_val"
+            }.issubset(set(fm.columns))
+            assert int(fm["n_val"].sum()) == len(y)
+            assert "brier" in res["oof_summary"]
+            assert res["elapsed_seconds"] >= 0
+
+        assert len(summary) == 2
+        assert np.all(np.diff(summary["pr_auc"].to_numpy()) <= 0)
+
+    def test_amount_only_lr_skips_resampling(self, data):
+        X, y = data
+        _, res_none = run_cv_suite_cached(
+            X, y, models=("amount_only_lr",), resampling_modes=("none",), n_splits=3
+        )
+        _, res_smote = run_cv_suite_cached(
+            X,
+            y,
+            models=("amount_only_lr",),
+            resampling_modes=("k_smoteenn",),
+            n_splits=3,
+            kmeans_smote_kwargs=FAST_KMSMOTE,
+        )
+        # amount_only_lr ignores the resampling mode -> identical OOF probs.
+        np.testing.assert_array_equal(
+            res_none["amount_only_lr__none"]["oof_prob"],
+            res_smote["amount_only_lr__k_smoteenn"]["oof_prob"],
+        )
+        assert ((res_none["amount_only_lr__none"]["oof_prob"] >= 0) & (
+            res_none["amount_only_lr__none"]["oof_prob"] <= 1)).all()
+
+    def test_progress_fn_called_per_fold(self, data):
+        X, y = data
+        msgs: list[str] = []
+        run_cv_suite_cached(
+            X,
+            y,
+            models=("logistic_regression",),
+            resampling_modes=("none",),
+            n_splits=3,
+            progress_fn=msgs.append,
+        )
+        assert len(msgs) == 3  # one compact update per fold
+        assert all("elapsed" in msg for msg in msgs)
+
+
+class TestFitAndPredictCalibrated:
+    def test_sigmoid_and_isotonic_probs_in_range(self, data):
+        X, y = data
+        est = LogisticRegression(alpha=1.0, l1_ratio=0.0, max_iter=1000, random_state=42)
+        X_tr, X_ev, y_tr, y_ev = train_test_split(
+            X, y, test_size=0.3, random_state=42, stratify=y
+        )
+        for method in ("sigmoid", "isotonic"):
+            p = fit_and_predict_calibrated(est, X_tr, y_tr, X_ev, method=method, cv=3)
+            assert p.ndim == 1 and len(p) == len(X_ev)
+            assert np.isfinite(p).all()
+            assert ((p >= 0) & (p <= 1)).all()
+
+    def test_invalid_method_raises(self, data):
+        X, y = data
+        est = LogisticRegression(alpha=1.0, l1_ratio=0.0, max_iter=1000, random_state=42)
+        with pytest.raises(ValueError, match="sigmoid"):
+            fit_and_predict_calibrated(est, X, y, X, method="linear", cv=3)
+
+
+class TestComputeXGBTreeSHAP:
+    def test_shape_sorted_nonnegative_and_deterministic(self, data):
+        X, y = data
+        est = XGBClassifier(n_estimators=20, eval_metric="logloss", random_state=42, n_jobs=1)
+        est.fit(X.to_numpy(), y.to_numpy())
+        names = list(X.columns)
+        df = compute_xgb_treeshap(est, X.to_numpy(), names, max_rows=30, random_state=42)
+        assert list(df.columns) == ["feature", "mean_abs_shap", "mean_shap"]
+        assert len(df) == len(names)
+        assert set(df["feature"]) == set(names)
+        assert (df["mean_abs_shap"] >= 0).all()
+        assert np.all(np.diff(df["mean_abs_shap"].to_numpy()) <= 0)  # descending
+        # deterministic subsample -> identical frame
+        df2 = compute_xgb_treeshap(est, X.to_numpy(), names, max_rows=30, random_state=42)
+        pd.testing.assert_frame_equal(df, df2)

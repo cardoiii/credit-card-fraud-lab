@@ -14,6 +14,7 @@
     "sample_rows": null,
     "quick": false,
     "temporal_cutoff_hours": 36.0,
+    "temporal_inner_splits": 3,
     "review_cost": 10.0,
     "chargeback_fee": 20.0,
     "decline_cost": 5.0,
@@ -22,6 +23,8 @@
     "skip_calibration": false,
     "skip_shap": false,
     "skip_drift": false,
+    "cache_out": "data/processed/oof_cache.npz",
+    "rebuild_thresholds_from_cache": null,
     "calibration_cv": 3
   },
   "dataset": {
@@ -68,7 +71,7 @@
     "TimeSin",
     "TimeCos"
   ],
-  "runtime_seconds": 1257.45,
+  "runtime_seconds": 1363.54,
   "versions": {
     "python": "3.15.3",
     "pandas": "3.1.2",
@@ -79,20 +82,100 @@
   },
   "failures": [],
   "per_model_seconds": {
-    "amount_only_lr__none": 0.88,
-    "amount_only_lr__k_smoteenn": 0.87,
-    "decision_tree__none": 66.89,
-    "decision_tree__k_smoteenn": 117.57,
-    "logistic_regression__none": 2.11,
-    "logistic_regression__k_smoteenn": 4.39,
-    "logistic_regression_balanced__none": 3.74,
-    "logistic_regression_balanced__k_smoteenn": 5.04,
-    "random_forest__none": 190.85,
-    "random_forest__k_smoteenn": 250.15,
-    "xgboost__none": 8.01,
-    "xgboost__k_smoteenn": 12.66,
-    "xgboost_weighted__none": 8.01,
-    "xgboost_weighted__k_smoteenn": 12.76
+    "amount_only_lr__none": 0.89,
+    "amount_only_lr__k_smoteenn": 0.83,
+    "decision_tree__none": 67.75,
+    "decision_tree__k_smoteenn": 116.99,
+    "logistic_regression__none": 2.05,
+    "logistic_regression__k_smoteenn": 4.43,
+    "logistic_regression_balanced__none": 3.71,
+    "logistic_regression_balanced__k_smoteenn": 5.14,
+    "random_forest__none": 191.37,
+    "random_forest__k_smoteenn": 254.95,
+    "xgboost__none": 8.24,
+    "xgboost__k_smoteenn": 12.76,
+    "xgboost_weighted__none": 8.27,
+    "xgboost_weighted__k_smoteenn": 13.87
+  },
+  "threshold_grids": {
+    "strategy": "per-model hybrid grid (no rounding, full float precision on write)",
+    "components": {
+      "shared_backbone_points": 280,
+      "fine_tail": "1.0 - logspace(-1, -7, 25)",
+      "alert_rate_quantiles": "1.0 - (target * period_days) / n, targets 5..1000 alerts/day, period_days=2.0, clamped to [0, 1]"
+    },
+    "per_model": {
+      "amount_only_lr__none": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "amount_only_lr__k_smoteenn": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "decision_tree__none": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "decision_tree__k_smoteenn": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "logistic_regression__none": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "logistic_regression__k_smoteenn": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "logistic_regression_balanced__none": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "logistic_regression_balanced__k_smoteenn": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "random_forest__none": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "random_forest__k_smoteenn": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "xgboost__none": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "xgboost__k_smoteenn": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "xgboost_weighted__none": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      },
+      "xgboost_weighted__k_smoteenn": {
+        "n_thresholds": 326,
+        "min_threshold": 0.0,
+        "max_threshold": 1.0
+      }
+    }
   },
   "oos_thresholds": {
     "amount_only_lr__none": {
@@ -188,38 +271,38 @@
     "xgboost__none": {
       "cost_model": "payments",
       "n_folds": 5,
-      "mean_precision": 0.8582596336631905,
-      "mean_recall": 0.7589697648376259,
-      "mean_f1": 0.8051631255087864,
-      "total_cost": 26628.170000000002,
-      "net_benefit": 41423.22
+      "mean_precision": 0.9292405719906339,
+      "mean_recall": 0.8032922732362822,
+      "mean_f1": 0.8615626553145747,
+      "total_cost": 20887.940000000002,
+      "net_benefit": 47163.45
     },
     "xgboost__k_smoteenn": {
       "cost_model": "payments",
       "n_folds": 5,
-      "mean_precision": 0.8172165772274228,
-      "mean_recall": 0.8159238521836507,
-      "mean_f1": 0.8130009470685831,
-      "total_cost": 22138.75,
-      "net_benefit": 45912.64
+      "mean_precision": 0.8865707017529509,
+      "mean_recall": 0.7948264277715565,
+      "mean_f1": 0.8361627459418084,
+      "total_cost": 22528.079999999998,
+      "net_benefit": 45523.31
     },
     "xgboost_weighted__none": {
       "cost_model": "payments",
       "n_folds": 5,
-      "mean_precision": 0.8983047131896237,
-      "mean_recall": 0.8139081746920492,
-      "mean_f1": 0.8537933571444262,
-      "total_cost": 21125.410000000003,
-      "net_benefit": 46925.979999999996
+      "mean_precision": 0.9143212139469824,
+      "mean_recall": 0.8096976483762598,
+      "mean_f1": 0.8586695764971262,
+      "total_cost": 20966.559999999998,
+      "net_benefit": 47084.829999999994
     },
     "xgboost_weighted__k_smoteenn": {
       "cost_model": "payments",
       "n_folds": 5,
-      "mean_precision": 0.7953341232910603,
-      "mean_recall": 0.7990145576707726,
-      "mean_f1": 0.7921800419400076,
-      "total_cost": 24777.600000000002,
-      "net_benefit": 43273.78999999999
+      "mean_precision": 0.8203923709444428,
+      "mean_recall": 0.8118029115341546,
+      "mean_f1": 0.8132602557337572,
+      "total_cost": 22417.27,
+      "net_benefit": 45634.119999999995
     }
   },
   "shap": {
@@ -236,7 +319,9 @@
     "cutoff_seconds": 129600.0,
     "n_train": 191528,
     "n_test": 92198,
-    "policy": "threshold chosen on train side via business_cost_curve (amounts), applied unchanged to test side",
+    "threshold_selection": "inner_cv_oof",
+    "inner_splits": 3,
+    "policy": "threshold chosen on train side via inner-CV out-of-fold payments P&L optimum, applied unchanged to test side",
     "test_cost_model": {
       "review_cost": 10.0,
       "chargeback_fee": 20.0,
@@ -263,12 +348,12 @@
       "random_forest__raw": 0.0004080950779843381,
       "random_forest__sigmoid": 0.0008130442982856055,
       "random_forest__isotonic": 0.0005090866633208301,
-      "xgboost__raw": 0.000503098540275998,
-      "xgboost__sigmoid": 0.0012353088677882654,
-      "xgboost__isotonic": 0.0012353319832477255,
-      "xgboost_weighted__raw": 0.00038260782285952274,
-      "xgboost_weighted__sigmoid": 0.0003579980924688632,
-      "xgboost_weighted__isotonic": 0.00035740290095904824
+      "xgboost__raw": 0.00034380978137651334,
+      "xgboost__sigmoid": 0.0003634545566171533,
+      "xgboost__isotonic": 0.0003716069964513535,
+      "xgboost_weighted__raw": 0.00036362547955213977,
+      "xgboost_weighted__sigmoid": 0.00035330443176452954,
+      "xgboost_weighted__isotonic": 0.0003646399244254952
     }
   },
   "drift": {
@@ -287,6 +372,18 @@
       "stable": 15,
       "moderate": 9,
       "significant": 6
+    },
+    "day1_vs_day2": {
+      "status": "done",
+      "cutoff_seconds": 86400.0,
+      "n_day1": 144236,
+      "n_day2": 139490,
+      "n_bins": 10,
+      "status_counts": {
+        "stable": 15,
+        "moderate": 7,
+        "significant": 8
+      }
     }
   }
 }

@@ -294,6 +294,19 @@ class TestExtendedRegistry:
         p = ext["amount_only_lr"].get_params()
         assert (p["alpha"], p["l1_ratio"], p["max_iter"]) == (1.0, 0.0, 1000)
 
+    def test_xgboost_max_delta_step_set_on_all_builders(self):
+        # max_delta_step=1 bounds leaf log-odds updates to prevent
+        # Newton-step overshoot (float32 logit underflow) under extreme
+        # class imbalance; every XGBClassifier builder must carry it.
+        reg = build_model_registry()
+        assert isinstance(reg["xgboost"], XGBClassifier)
+        assert reg["xgboost"].get_params()["max_delta_step"] == 1
+        ext = build_extended_model_registry(scale_pos_weight=3.0)
+        assert isinstance(ext["xgboost"], XGBClassifier)
+        assert ext["xgboost"].get_params()["max_delta_step"] == 1
+        assert isinstance(ext["xgboost_weighted"], XGBClassifier)
+        assert ext["xgboost_weighted"].get_params()["max_delta_step"] == 1
+
 
 class TestAmountOnlyLR:
     def test_pipeline_uses_only_amount_column(self, data):

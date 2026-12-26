@@ -83,6 +83,9 @@ def build_model_registry(random_state: int = 42, n_jobs: int = 1) -> dict:
         "xgboost": XGBClassifier(
             n_estimators=200,
             eval_metric="logloss",
+            # Bounds leaf log-odds updates to prevent Newton-step overshoot
+            # under extreme class imbalance (float32 logit underflow).
+            max_delta_step=1,
             random_state=random_state,
             n_jobs=n_jobs,
         ),
@@ -318,6 +321,9 @@ def build_extended_model_registry(
         n_estimators=200,
         eval_metric="logloss",
         scale_pos_weight=scale_pos_weight,
+        # Bounds leaf log-odds updates to prevent Newton-step overshoot
+        # under extreme class imbalance (float32 logit underflow).
+        max_delta_step=1,
         random_state=random_state,
         n_jobs=n_jobs,
     )

@@ -177,17 +177,23 @@ class TestRunExperiments:
         # --- Tier 2: temporal / calibration / drift / oos present, no SHAP file
         # (no xgboost model selected).
         for name in ["temporal_comparison.csv", "calibration_curves.csv",
-                     "drift_report.csv", "oos_thresholds.csv"]:
+                     "drift_report.csv", "day1_vs_day2_drift.csv",
+                     "oos_thresholds.csv"]:
             assert (out_dir / name).exists(), f"missing {name}"
         assert not (out_dir / "feature_importance.csv").exists()
 
         temporal = pd.read_csv(out_dir / "temporal_comparison.csv")
         assert len(temporal) == 2  # one row per selected model
         assert {"model_name", "resampling", "n_train", "n_test", "threshold",
-                "train_precision", "test_precision", "test_recall", "test_f1",
+                "train_precision", "train_recall", "train_f1", "train_total_cost",
+                "test_precision", "test_recall", "test_f1",
                 "test_total_cost", "test_net_benefit"}.issubset(set(temporal.columns))
         assert (temporal["resampling"] == "none").all()
         assert (temporal["n_train"] + temporal["n_test"] == N_ROWS).all()
+        # Train-side columns come from the inner-CV out-of-fold selection.
+        assert temporal[["train_precision", "train_recall", "train_f1",
+                         "train_total_cost"]].notna().all().all()
+        assert (temporal["threshold"] >= 0).all() and (temporal["threshold"] <= 1).all()
 
         cal = pd.read_csv(out_dir / "calibration_curves.csv")
         assert {"model_name", "method", "mean_predicted_prob",
@@ -202,6 +208,15 @@ class TestRunExperiments:
         assert set(drift["status"]) <= {"stable", "moderate", "significant"}
         assert (np.diff(drift["psi"].to_numpy()) <= 0).all()  # worst first
 
+        # --- day1_vs_day2_drift.csv: balanced 24h-cycle split of the full frame
+        # (fixture Time spans 48h, so both partitions are non-empty).
+        day12 = pd.read_csv(out_dir / "day1_vs_day2_drift.csv")
+        assert len(day12) == 30  # Amount + TimeOfDay + V1..V28
+        assert {"column", "psi", "status", "ks_stat", "p_value", "ref_mean",
+                "curr_mean", "mean_shift"}.issubset(set(day12.columns))
+        assert set(day12["status"]) <= {"stable", "moderate", "significant"}
+        assert (np.diff(day12["psi"].to_numpy()) <= 0).all()  # worst first
+
         oos = pd.read_csv(out_dir / "oos_thresholds.csv")
         assert {"model_key", "fold", "threshold", "tp", "fp", "fn", "tn",
                 "precision", "recall", "f1", "total_cost",
@@ -212,10 +227,22 @@ class TestRunExperiments:
         # --- meta Tier 2 sections ---
         assert meta["temporal"]["cutoff_hours"] == 36.0
         assert meta["temporal"]["n_train"] + meta["temporal"]["n_test"] == N_ROWS
+        # Inner-CV out-of-fold threshold selection is recorded in the meta.
+        assert meta["temporal"]["threshold_selection"] == "inner_cv_oof"
+        assert meta["temporal"]["inner_splits"] == 3  # default (not --quick)
+        assert "inner-CV" in meta["temporal"]["policy"]
         assert meta["calibration"]["cv"] == 3  # not --quick
         assert len(meta["calibration"]["brier"]) == 6  # 2 models x 3 methods
         counts = meta["drift"]["status_counts"]
         assert counts["stable"] + counts["moderate"] + counts["significant"] == 30
+        # Day-1 vs Day-2 drift section: both partitions cover the full frame.
+        d12_meta = meta["drift"]["day1_vs_day2"]
+        assert d12_meta["status"] == "done"
+        assert d12_meta["cutoff_seconds"] == 24 * 3600.0
+        assert d12_meta["n_day1"] + d12_meta["n_day2"] == N_ROWS
+        assert d12_meta["n_day1"] > 0 and d12_meta["n_day2"] > 0
+        d12_counts = d12_meta["status_counts"]
+        assert d12_counts["stable"] + d12_counts["moderate"] + d12_counts["significant"] == 30
         assert set(meta["per_model_seconds"]) == set(comparison["model_key"])
         assert set(meta["oos_thresholds"]) == set(comparison["model_key"])
         assert meta["shap"]["status"] == "no xgboost models selected"
@@ -323,7 +350,8 @@ class TestRunExperiments:
         ])
         assert rc == 0
         for name in ["temporal_comparison.csv", "calibration_curves.csv",
-                     "feature_importance.csv", "drift_report.csv"]:
+                     "feature_importance.csv", "drift_report.csv",
+                     "day1_vs_day2_drift.csv"]:
             assert not (out_dir / name).exists(), f"unexpected {name}"
         # oos_thresholds is not skippable: it comes from the main suite.
         assert (out_dir / "oos_thresholds.csv").exists()
@@ -343,6 +371,7 @@ class TestRunExperiments:
         assert len(args.model_list) == 7  # default: all extended-registry keys
         # Tier 2 defaults.
         assert args.temporal_cutoff_hours == 36.0
+        assert args.temporal_inner_splits == 2  # quick -> small inner CV
         assert args.review_cost == 10.0
         assert args.chargeback_fee == 20.0
         assert args.decline_cost == 5.0
@@ -355,6 +384,15 @@ class TestRunExperiments:
         args2 = run_experiments.parse_args(["--quick", "--n-splits", "5"])
         assert args2.n_splits == 5
         assert args2.calibration_cv == 2  # still quick -> small calibration CV
+        assert args2.temporal_inner_splits == 2  # still quick -> small inner CV
+        # temporal_inner_splits sentinel: default 3 outside --quick, explicit wins.
+        assert run_experiments.parse_args([]).temporal_inner_splits == 3
+        assert run_experiments.parse_args(
+            ["--temporal-inner-splits", "4"]
+        ).temporal_inner_splits == 4
+        assert run_experiments.parse_args(
+            ["--quick", "--temporal-inner-splits", "5"]
+        ).temporal_inner_splits == 5
         # OOF cache resolution: skipped under --quick; default path otherwise;
         # 'none' (any case) disables; an explicit path always wins.
         assert args.cache_out is None  # --quick -> no cache
@@ -404,6 +442,23 @@ class TestRunExperiments:
         meta = json.loads((out_dir / "experiment_meta.json").read_text())
         assert meta["threshold_grids"]["components"]["shared_backbone_points"] == 280
         assert set(meta["threshold_grids"]["per_model"]) == expected_keys
+
+        # Temporal OOF keys share the SAME cache as the CV oof_prob__* arrays.
+        assert set(cache_meta["temporal_keys"]) == {
+            run_experiments.sanitize_key("logistic_regression"),
+            run_experiments.sanitize_key("decision_tree"),
+        }
+        n_train = meta["temporal"]["n_train"]
+        n_test = meta["temporal"]["n_test"]
+        for model in ("logistic_regression", "decision_tree"):
+            key = run_experiments.sanitize_key(model)
+            inner_oof = cache[f"temporal_inner_oof__{key}"]
+            test_prob = cache[f"temporal_test_prob__{key}"]
+            assert inner_oof.size == n_train
+            assert test_prob.size == n_test
+            assert np.isfinite(inner_oof).all() and np.isfinite(test_prob).all()
+            # OOF train probs must cover every train row (inner folds are disjoint).
+            assert (inner_oof > 0).any()
 
         # Rebuild from cache: identical grids, meta updated in place, no retraining.
         grids_before = pd.read_csv(out_dir / "threshold_grids.csv")

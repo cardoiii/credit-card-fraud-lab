@@ -23,13 +23,21 @@ Tier 2 (v2 fintech rigor):
 - ``artifacts/temporal_comparison.csv`` out-of-time train/test comparison per model
 - ``artifacts/calibration_curves.csv``  reliability tables (raw/sigmoid/isotonic)
 - ``artifacts/drift_report.csv``        per-column PSI/KS drift around the cutoff
+- ``artifacts/day1_vs_day2_drift.csv``  balanced-cycle (24h split) PSI/KS drift
 - ``artifacts/oos_thresholds.csv``      out-of-fold threshold transfer per fold
 - ``artifacts/feature_importance.csv``  native TreeSHAP importances for xgboost variants
 
+Temporal thresholds are selected out-of-fold: an inner ``StratifiedKFold``
+(``--temporal-inner-splits``, default 3 / 2 under ``--quick``) inside the train
+side produces OOF probabilities, and the payments P&L optimum on those is
+applied unchanged to the test side.
+
 Local cache (gitignored ``data/processed/``): ``--cache-out`` writes an OOF
-prediction cache (``.npz``) after the CV suite so ``--rebuild-thresholds-from-cache``
-regenerates ``threshold_grids.csv`` in seconds without retraining. Skipped
-under ``--quick``; pass ``--cache-out none`` to disable.
+prediction cache (``.npz``) after the temporal loop so ``--rebuild-thresholds-from-cache``
+regenerates ``threshold_grids.csv`` in seconds without retraining. The cache
+holds ``oof_prob__*`` (CV suite) plus ``temporal_inner_oof__*`` /
+``temporal_test_prob__*`` arrays. Skipped under ``--quick``; pass
+``--cache-out none`` to disable.
 
 Skipped stages (``--skip-*``) produce no file. Every stage failure is recorded
 in ``experiment_meta.json`` under ``failures`` and forces exit code 1; a fatal
@@ -49,7 +57,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold, train_test_split
 
 from credit_card_fraud_lab.data import (
     drop_duplicates,
@@ -151,6 +159,13 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=36.0,
         help="raw-Time seconds / 3600 split point for temporal and drift stages",
     )
+    parser.add_argument(
+        "--temporal-inner-splits",
+        type=int,
+        default=None,
+        help="inner CV folds for out-of-fold temporal threshold selection "
+        "(default 3; 2 under --quick)",
+    )
     parser.add_argument("--review-cost", type=float, default=10.0)
     parser.add_argument("--chargeback-fee", type=float, default=20.0)
     parser.add_argument("--decline-cost", type=float, default=5.0)
@@ -181,12 +196,16 @@ def parse_args(argv=None) -> argparse.Namespace:
     if args.quick:
         if args.n_splits is None:
             args.n_splits = 2
+        if args.temporal_inner_splits is None:
+            args.temporal_inner_splits = 2
         if args.sample_rows is None:
             args.sample_rows = 10000
         if args.modes is None:
             args.modes = "none,k_smoteenn"
     if args.n_splits is None:
         args.n_splits = 5
+    if args.temporal_inner_splits is None:
+        args.temporal_inner_splits = 3
     # Calibration CV stays tiny under --quick; otherwise the sklearn default.
     args.calibration_cv = 2 if args.quick else 3
     # Cache path resolution: unset -> default (skipped under --quick);
@@ -522,31 +541,6 @@ def main(argv=None) -> int:
         return 1
     log(f"Suite done: {len(results)} model x mode combos in {round(time.perf_counter() - t0, 1)}s")
 
-    # 5b. Local OOF prediction cache (gitignored data/processed/) so future
-    # grid/economics rebuilds skip retraining. Skipped under --quick or
-    # --cache-out none; failure here is recorded but non-fatal to artifacts.
-    if args.cache_out:
-        cache_path = Path(args.cache_out)
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            fold_ids = next(iter(results.values()))["fold_ids"]
-            np.savez(
-                cache_path,
-                y=y_arr,
-                amounts=amounts,
-                raw_time=raw_time,
-                fold_ids=fold_ids,
-                meta=np.array(json.dumps({"model_keys": list(results)})),
-                **{
-                    f"oof_prob__{sanitize_key(k)}": res["oof_prob"]
-                    for k, res in results.items()
-                },
-            )
-            log(f"Wrote OOF cache {cache_path} ({len(results)} models)")
-        except Exception as exc:  # noqa: BLE001 - record and continue
-            failures.append({"stage": "oof_cache", "error": str(exc)})
-            log(f"ERROR OOF cache save failed: {exc}")
-
     # 6. model_comparison.csv: suite summary + fold mean/std + business-cost
     #    optimal threshold recomputed on OOF probs (notebook-compatible cols).
     summary = summary.copy()
@@ -624,31 +618,75 @@ def main(argv=None) -> int:
     )
 
     # 10. temporal_comparison.csv: per-model out-of-time train/test comparison.
-    # Threshold is chosen on the train side (business cost, amounts) and
-    # applied unchanged to the test side; test cost uses the payments model.
+    # The threshold is chosen OUT OF FOLD on the train side: an inner
+    # StratifiedKFold strictly inside train_idx produces OOF probabilities, and
+    # the payments P&L optimum on those OOF probs is applied unchanged to the
+    # test side. This avoids memorising in-sample train probabilities. After
+    # the inner loop the model is refit once on the full train side; the test
+    # side is never seen during selection.
     temporal_section = None
+    temporal_cache: dict[str, dict[str, np.ndarray]] = {}
     if train_idx is not None and not args.skip_temporal:
         rows = []
         for model in args.model_list:
             try:
+                X_tr, y_tr = X.iloc[train_idx], y_arr[train_idx]
+                X_te, y_te = X.iloc[test_idx], y_arr[test_idx]
+                amt_tr = amounts[train_idx]
+
+                # StratifiedKFold needs at least n_splits members per class;
+                # clamp down (and log the effective count) only for tiny
+                # fixtures, otherwise let it fail loudly.
+                n_pos_tr = int(np.count_nonzero(y_tr == 1))
+                n_neg_tr = int(len(y_tr) - n_pos_tr)
+                inner_splits = args.temporal_inner_splits
+                max_supported = min(n_pos_tr, n_neg_tr)
+                if inner_splits > max_supported:
+                    inner_splits = max(2, max_supported)
+                    log(
+                        f"temporal {model}: clamped inner splits "
+                        f"{args.temporal_inner_splits} -> {inner_splits} "
+                        f"(train side: {len(y_tr)} rows, {n_pos_tr} positives, "
+                        f"{n_neg_tr} negatives)"
+                    )
+                skf = StratifiedKFold(n_splits=inner_splits, shuffle=True, random_state=42)
+                train_oof_prob = np.zeros(len(y_tr), dtype=float)
+                for inner_tr, inner_va in skf.split(X_tr, y_tr):
+                    pipe_fold = build_estimator_pipeline(
+                        model,
+                        list(X.columns),
+                        resampling="none",
+                        random_state=args.random_state,
+                        n_jobs=args.n_jobs,
+                        y_train=y_tr[inner_tr],
+                    )
+                    pipe_fold.fit(X_tr.iloc[inner_tr], y_tr[inner_tr])
+                    train_oof_prob[inner_va] = pipe_fold.predict_proba(X_tr.iloc[inner_va])[:, 1]
+
+                _, best_tr = payments_cost_curve(
+                    y_tr,
+                    train_oof_prob,
+                    amt_tr,
+                    review_cost=args.review_cost,
+                    chargeback_fee=args.chargeback_fee,
+                    decline_cost=args.decline_cost,
+                    period_days=1.0,
+                )
+                thr = float(best_tr["threshold"])
+
+                # Refit once on the full train side; evaluate on the untouched
+                # test side with the OOF-selected threshold.
                 pipe = build_estimator_pipeline(
                     model,
                     list(X.columns),
                     resampling="none",
                     random_state=args.random_state,
                     n_jobs=args.n_jobs,
-                    y_train=y_arr[train_idx],
+                    y_train=y_tr,
                 )
-                X_tr, y_tr = X.iloc[train_idx], y_arr[train_idx]
-                X_te, y_te = X.iloc[test_idx], y_arr[test_idx]
                 pipe.fit(X_tr, y_tr)
-                p_tr = pipe.predict_proba(X_tr)[:, 1]
                 p_te = pipe.predict_proba(X_te)[:, 1]
-                _, best_tr = business_cost_curve(
-                    y_tr, p_tr, fp_cost=FP_COST, fn_cost=FN_COST, amounts=amounts[train_idx]
-                )
-                thr = float(best_tr["threshold"])
-                tm = evaluate_at_threshold(y_tr, p_tr, threshold=thr)
+                tm = evaluate_at_threshold(y_tr, train_oof_prob, threshold=thr)
                 em = evaluate_at_threshold(y_te, p_te, threshold=thr)
                 _, pay = payments_cost_curve(
                     y_te,
@@ -660,6 +698,7 @@ def main(argv=None) -> int:
                     period_days=1.0,
                     thresholds=[thr],
                 )
+                temporal_cache[model] = {"train_oof": train_oof_prob, "test_prob": p_te}
                 rows.append(
                     {
                         "model_name": model,
@@ -692,9 +731,11 @@ def main(argv=None) -> int:
             "cutoff_seconds": cutoff_seconds,
             "n_train": int(len(train_idx)),
             "n_test": int(len(test_idx)),
+            "threshold_selection": "inner_cv_oof",
+            "inner_splits": args.temporal_inner_splits,
             "policy": (
-                "threshold chosen on train side via business_cost_curve (amounts), "
-                "applied unchanged to test side"
+                "threshold chosen on train side via inner-CV out-of-fold "
+                "payments P&L optimum, applied unchanged to test side"
             ),
             "test_cost_model": {
                 "review_cost": args.review_cost,
@@ -703,6 +744,48 @@ def main(argv=None) -> int:
                 "period_days": 1.0,
             },
         }
+
+    # 10b. Local OOF prediction cache (gitignored data/processed/) so future
+    # grid/economics rebuilds skip retraining. Written AFTER the temporal loop
+    # so temporal out-of-fold keys fold into the SAME .npz alongside the
+    # oof_prob__* arrays (rebuild mode only reads model_keys + oof_prob__*, so
+    # the extra arrays are harmless). Skipped under --quick or --cache-out
+    # none; failure here is recorded but non-fatal to artifacts.
+    if args.cache_out:
+        cache_path = Path(args.cache_out)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            fold_ids = next(iter(results.values()))["fold_ids"]
+            np.savez(
+                cache_path,
+                y=y_arr,
+                amounts=amounts,
+                raw_time=raw_time,
+                fold_ids=fold_ids,
+                meta=np.array(json.dumps({
+                    "model_keys": list(results),
+                    "temporal_keys": [sanitize_key(m) for m in temporal_cache],
+                })),
+                **{
+                    f"oof_prob__{sanitize_key(k)}": res["oof_prob"]
+                    for k, res in results.items()
+                },
+                **{
+                    f"temporal_inner_oof__{sanitize_key(m)}": d["train_oof"]
+                    for m, d in temporal_cache.items()
+                },
+                **{
+                    f"temporal_test_prob__{sanitize_key(m)}": d["test_prob"]
+                    for m, d in temporal_cache.items()
+                },
+            )
+            log(
+                f"Wrote OOF cache {cache_path} ({len(results)} models + "
+                f"{len(temporal_cache)} temporal)"
+            )
+        except Exception as exc:  # noqa: BLE001 - record and continue
+            failures.append({"stage": "oof_cache", "error": str(exc)})
+            log(f"ERROR OOF cache save failed: {exc}")
 
     # 11. calibration_curves.csv: raw / sigmoid / isotonic reliability tables
     # on the test side. The whole ImbPipeline is passed to the calibrator so
@@ -824,6 +907,50 @@ def main(argv=None) -> int:
         except ValueError as exc:  # noqa: BLE001 - record and continue
             failures.append({"stage": "drift", "error": str(exc)})
             log(f"ERROR drift failed: {exc}")
+
+    # 13b. day1_vs_day2_drift.csv: balanced-cycle drift check. Splitting the
+    # full frame at exactly 24h puts both partitions on the same time-of-day
+    # cycle, so PSI is not confounded by hour-of-day composition. Guarded: an
+    # empty partition skips with a metadata note instead of raising.
+    if not args.skip_drift:
+        day1_cutoff = 24 * 3600.0
+        d1_mask = raw_time_full < day1_cutoff
+        d2_mask = raw_time_full >= day1_cutoff
+        n_day1, n_day2 = int(d1_mask.sum()), int(d2_mask.sum())
+        drift_section = drift_section or {}  # keep note even if main drift failed
+        if n_day1 == 0 or n_day2 == 0:
+            log(
+                f"Day-1 vs Day-2 drift skipped: empty partition "
+                f"(day1={n_day1}, day2={n_day2}, cutoff={day1_cutoff:.0f}s)"
+            )
+            drift_section["day1_vs_day2"] = {
+                "status": "skipped",
+                "reason": "empty partition",
+                "cutoff_seconds": day1_cutoff,
+                "n_day1": n_day1,
+                "n_day2": n_day2,
+            }
+        else:
+            try:
+                d12_cols = ["Amount", "TimeOfDay"] + [f"V{i}" for i in range(1, 29)]
+                drift12 = compute_drift_report(eng[d1_mask], eng[d2_mask], d12_cols, n_bins=DRIFT_N_BINS)
+                drift12_path = output_dir / "day1_vs_day2_drift.csv"
+                drift12.to_csv(drift12_path, index=False)
+                log(f"Wrote {drift12_path} ({len(drift12)} columns)")
+                drift_section["day1_vs_day2"] = {
+                    "status": "done",
+                    "cutoff_seconds": day1_cutoff,
+                    "n_day1": n_day1,
+                    "n_day2": n_day2,
+                    "n_bins": DRIFT_N_BINS,
+                    "status_counts": {
+                        s: int((drift12["status"] == s).sum())
+                        for s in ("stable", "moderate", "significant")
+                    },
+                }
+            except ValueError as exc:  # noqa: BLE001 - record and continue
+                failures.append({"stage": "day1_vs_day2_drift", "error": str(exc)})
+                log(f"ERROR day1_vs_day2 drift failed: {exc}")
 
     # 14. oos_thresholds.csv: threshold transfer across folds of the suite.
     oos_section: dict[str, dict] = {}

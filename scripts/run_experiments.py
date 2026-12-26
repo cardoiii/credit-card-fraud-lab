@@ -16,7 +16,7 @@ Tier 1 (column-compatible with notebooks/fraud_explorer.py):
 - ``artifacts/model_comparison.csv``    summary sorted by pr_auc + fold mean/std + optimal threshold
 - ``artifacts/fold_metrics.csv``        per-fold rows for every model x mode
 - ``artifacts/pr_curves.csv``           PR curve points (<=500 per model_key)
-- ``artifacts/threshold_grids.csv``     shared threshold grid with amount sums
+- ``artifacts/threshold_grids.csv``     per-model hybrid threshold grid with amount sums
 
 Tier 2 (v2 fintech rigor):
 
@@ -25,6 +25,11 @@ Tier 2 (v2 fintech rigor):
 - ``artifacts/drift_report.csv``        per-column PSI/KS drift around the cutoff
 - ``artifacts/oos_thresholds.csv``      out-of-fold threshold transfer per fold
 - ``artifacts/feature_importance.csv``  native TreeSHAP importances for xgboost variants
+
+Local cache (gitignored ``data/processed/``): ``--cache-out`` writes an OOF
+prediction cache (``.npz``) after the CV suite so ``--rebuild-thresholds-from-cache``
+regenerates ``threshold_grids.csv`` in seconds without retraining. Skipped
+under ``--quick``; pass ``--cache-out none`` to disable.
 
 Skipped stages (``--skip-*``) produce no file. Every stage failure is recorded
 in ``experiment_meta.json`` under ``failures`` and forces exit code 1; a fatal
@@ -36,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import re
 import time
 import traceback
 from datetime import datetime
@@ -54,6 +60,7 @@ from credit_card_fraud_lab.data import (
 )
 from credit_card_fraud_lab.drift import compute_drift_report
 from credit_card_fraud_lab.metrics import (
+    build_hybrid_thresholds,
     business_cost_curve,
     calibration_summary,
     evaluate_at_threshold,
@@ -152,6 +159,21 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--skip-calibration", action="store_true")
     parser.add_argument("--skip-shap", action="store_true")
     parser.add_argument("--skip-drift", action="store_true")
+    # --- OOF cache / threshold rebuild --------------------------------------
+    parser.add_argument(
+        "--cache-out",
+        default=None,
+        help=(
+            "OOF prediction cache path (.npz); default data/processed/oof_cache.npz, "
+            "skipped under --quick, pass 'none' to disable entirely"
+        ),
+    )
+    parser.add_argument(
+        "--rebuild-thresholds-from-cache",
+        default=None,
+        metavar="CACHE_NPZ",
+        help="regenerate threshold_grids.csv (+ grid meta) from an existing cache, no retraining",
+    )
     args = parser.parse_args(argv)
 
     # --quick fills in only flags the user did not pass explicitly (sentinel
@@ -167,6 +189,12 @@ def parse_args(argv=None) -> argparse.Namespace:
         args.n_splits = 5
     # Calibration CV stays tiny under --quick; otherwise the sklearn default.
     args.calibration_cv = 2 if args.quick else 3
+    # Cache path resolution: unset -> default (skipped under --quick);
+    # explicit 'none' disables caching entirely. An explicit path always wins.
+    if args.cache_out is None:
+        args.cache_out = None if args.quick else "data/processed/oof_cache.npz"
+    elif str(args.cache_out).strip().lower() == "none":
+        args.cache_out = None
 
     registry_keys = set(build_extended_model_registry())
     args.model_list = [m.strip() for m in args.models.split(",")] if args.models else sorted(registry_keys)
@@ -282,9 +310,123 @@ def downsample_curve(curve: pd.DataFrame, max_points: int = PR_CURVE_MAX_POINTS)
     return curve.iloc[idx].reset_index(drop=True)
 
 
+def build_shared_grid() -> np.ndarray:
+    """Common backbone grid: fine low end (geomspace) + uniform mid/high."""
+    return np.unique(
+        np.concatenate([np.geomspace(1e-4, 0.05, 80), np.linspace(0.0, 1.0, 201)])
+    )
+
+
+def sanitize_key(key: str) -> str:
+    """Make a model_key safe as an .npz variable name."""
+    return re.sub(r"[^0-9a-zA-Z_]", "_", key)
+
+
+def write_threshold_grids(
+    y_arr: np.ndarray,
+    amounts: np.ndarray,
+    probs_by_key: dict[str, np.ndarray],
+    shared_grid: np.ndarray,
+    output_dir: Path,
+) -> dict:
+    """Per-model hybrid grids -> threshold_grids.csv; returns per-model meta.
+
+    Each model gets its own grid from ``build_hybrid_thresholds`` (shared
+    backbone + fine high-probability tail + exact alert-rate quantiles) so
+    models whose OOF probabilities saturate near 1.0 keep intermediate alert
+    volumes resolvable. Thresholds keep full float precision on write (pandas
+    default repr round-trips exactly; no rounding anywhere).
+    """
+    grid_frames = []
+    per_model: dict[str, dict] = {}
+    for key, prob in probs_by_key.items():
+        thresholds = build_hybrid_thresholds(prob, shared_grid)
+        grid = threshold_grid(y_arr, prob, thresholds=thresholds, amounts=amounts)
+        grid.insert(0, "model_key", key)
+        grid_frames.append(grid)
+        per_model[key] = {
+            "n_thresholds": int(len(thresholds)),
+            "min_threshold": float(thresholds[0]),
+            "max_threshold": float(thresholds[-1]),
+        }
+    grid_path = output_dir / "threshold_grids.csv"
+    if grid_frames:
+        pd.concat(grid_frames, ignore_index=True).to_csv(grid_path, index=False)
+    else:
+        empty_cols = ["model_key", "threshold", "tn", "fp", "fn", "tp",
+                      "precision", "recall", "f1", "fn_amount_sum", "tp_amount_sum"]
+        pd.DataFrame(columns=empty_cols).to_csv(grid_path, index=False)
+    log(f"Wrote {grid_path} ({len(probs_by_key)} models, hybrid per-model grids)")
+    return per_model
+
+
+def grid_strategy_section(shared_grid: np.ndarray, per_model: dict) -> dict:
+    """Meta section describing how threshold_grids.csv was built."""
+    return {
+        "strategy": "per-model hybrid grid (no rounding, full float precision on write)",
+        "components": {
+            "shared_backbone_points": int(len(shared_grid)),
+            "fine_tail": "1.0 - logspace(-1, -7, 25)",
+            "alert_rate_quantiles": (
+                "1.0 - (target * period_days) / n, targets 5..1000 alerts/day, "
+                "period_days=2.0, clamped to [0, 1]"
+            ),
+        },
+        "per_model": per_model,
+    }
+
+
+def rebuild_thresholds_from_cache(cache_path: Path, output_dir: Path) -> int:
+    """Regenerate threshold_grids.csv (+ grid metadata) from an OOF cache.
+
+    No training happens: labels, amounts, fold ids, and per-model OOF
+    probabilities are read from the ``.npz`` cache written by the main run, so
+    the rebuild completes in seconds. The ``threshold_grids`` section of an
+    existing ``experiment_meta.json`` is updated in place.
+    """
+    t0 = time.perf_counter()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cache = np.load(cache_path, allow_pickle=False)
+        cache_meta = json.loads(str(cache["meta"]))
+        y_arr = cache["y"]
+        amounts = cache["amounts"]
+        probs_by_key = {
+            key: cache[f"oof_prob__{sanitize_key(key)}"]
+            for key in cache_meta["model_keys"]
+        }
+    except Exception as exc:  # noqa: BLE001 - fatal for this mode
+        log(f"ERROR could not read cache {cache_path}: {exc}")
+        return 1
+
+    shared_grid = build_shared_grid()
+    per_model = write_threshold_grids(y_arr, amounts, probs_by_key, shared_grid, output_dir)
+
+    meta_path = output_dir / "experiment_meta.json"
+    existing: dict = {}
+    if meta_path.exists():
+        try:
+            existing = json.loads(meta_path.read_text())
+        except json.JSONDecodeError:
+            existing = {}
+    existing["threshold_grids"] = grid_strategy_section(shared_grid, per_model)
+    existing["threshold_rebuild"] = {
+        "cache": str(cache_path),
+        "runtime_seconds": round(time.perf_counter() - t0, 2),
+    }
+    meta_path.write_text(json.dumps(existing, indent=2))
+    log(f"Wrote {meta_path} (threshold_grids + threshold_rebuild sections)")
+    log(f"Rebuilt thresholds in {existing['threshold_rebuild']['runtime_seconds']}s (no training).")
+    return 0
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     t0 = time.perf_counter()
+    if args.rebuild_thresholds_from_cache:
+        return rebuild_thresholds_from_cache(
+            Path(args.rebuild_thresholds_from_cache), Path(args.output_dir)
+        )
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     failures: list[dict] = []
@@ -380,6 +522,31 @@ def main(argv=None) -> int:
         return 1
     log(f"Suite done: {len(results)} model x mode combos in {round(time.perf_counter() - t0, 1)}s")
 
+    # 5b. Local OOF prediction cache (gitignored data/processed/) so future
+    # grid/economics rebuilds skip retraining. Skipped under --quick or
+    # --cache-out none; failure here is recorded but non-fatal to artifacts.
+    if args.cache_out:
+        cache_path = Path(args.cache_out)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            fold_ids = next(iter(results.values()))["fold_ids"]
+            np.savez(
+                cache_path,
+                y=y_arr,
+                amounts=amounts,
+                raw_time=raw_time,
+                fold_ids=fold_ids,
+                meta=np.array(json.dumps({"model_keys": list(results)})),
+                **{
+                    f"oof_prob__{sanitize_key(k)}": res["oof_prob"]
+                    for k, res in results.items()
+                },
+            )
+            log(f"Wrote OOF cache {cache_path} ({len(results)} models)")
+        except Exception as exc:  # noqa: BLE001 - record and continue
+            failures.append({"stage": "oof_cache", "error": str(exc)})
+            log(f"ERROR OOF cache save failed: {exc}")
+
     # 6. model_comparison.csv: suite summary + fold mean/std + business-cost
     #    optimal threshold recomputed on OOF probs (notebook-compatible cols).
     summary = summary.copy()
@@ -442,23 +609,19 @@ def main(argv=None) -> int:
         pd.DataFrame(columns=["model_key", "threshold", "precision", "recall"]).to_csv(pr_path, index=False)
     log(f"Wrote {pr_path}")
 
-    # 9. threshold_grids.csv (shared grid: fine low end + uniform mid/high).
-    shared_grid = np.unique(
-        np.concatenate([np.geomspace(1e-4, 0.05, 80), np.linspace(0.0, 1.0, 201)])
+    # 9. threshold_grids.csv: per-model hybrid grids. Each model unions the
+    # shared backbone with a fine high-probability tail and exact alert-rate
+    # quantiles, so models whose OOF probabilities saturate near 1.0 (e.g.
+    # xgboost_weighted, logistic_regression_balanced) keep intermediate alert
+    # volumes resolvable. Full float precision is preserved on write.
+    shared_grid = build_shared_grid()
+    grid_per_model = write_threshold_grids(
+        y_arr,
+        amounts,
+        {key: res["oof_prob"] for key, res in results.items()},
+        shared_grid,
+        output_dir,
     )
-    grid_frames = []
-    for key, res in results.items():
-        grid = threshold_grid(y_arr, res["oof_prob"], thresholds=shared_grid, amounts=amounts)
-        grid.insert(0, "model_key", key)
-        grid_frames.append(grid)
-    grid_path = output_dir / "threshold_grids.csv"
-    if grid_frames:
-        pd.concat(grid_frames, ignore_index=True).to_csv(grid_path, index=False)
-    else:
-        empty_cols = ["model_key", "threshold", "tn", "fp", "fn", "tp",
-                      "precision", "recall", "f1", "fn_amount_sum", "tp_amount_sum"]
-        pd.DataFrame(columns=empty_cols).to_csv(grid_path, index=False)
-    log(f"Wrote {grid_path} ({len(shared_grid)} shared thresholds)")
 
     # 10. temporal_comparison.csv: per-model out-of-time train/test comparison.
     # Threshold is chosen on the train side (business cost, amounts) and
@@ -691,6 +854,7 @@ def main(argv=None) -> int:
     # 15. experiment_meta.json: base + Tier 2 sections + per-model timings.
     meta = base_meta(args, raw, clean, n_duplicates, null_count, n_rows_used, X, y_arr, t0, failures)
     meta["per_model_seconds"] = {k: round(res["elapsed_seconds"], 2) for k, res in results.items()}
+    meta["threshold_grids"] = grid_strategy_section(shared_grid, grid_per_model)
     meta["oos_thresholds"] = oos_section
     meta["shap"] = shap_section
     if temporal_section is not None:

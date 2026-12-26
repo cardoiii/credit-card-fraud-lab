@@ -19,6 +19,8 @@ _spec = importlib.util.spec_from_file_location("run_experiments", SCRIPT_PATH)
 run_experiments = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(run_experiments)
 
+from credit_card_fraud_lab.metrics import build_hybrid_thresholds, threshold_grid
+
 N_ROWS = 600
 N_FRAUD = 80
 
@@ -68,6 +70,7 @@ def run_cli(csv_path: Path, out_dir: Path, extra_args=None) -> int:
         "--n-jobs", "1",
         "--kmeans-clusters", "3",
         "--cluster-balance-threshold", "0.05",
+        "--cache-out", "none",  # tests must never write the repo data/processed/ cache
     ]
     if extra_args:
         argv.extend(extra_args)
@@ -147,19 +150,27 @@ class TestRunExperiments:
         assert set(counts.index) == set(comparison["model_key"])
         assert (counts <= run_experiments.PR_CURVE_MAX_POINTS).all()
 
-        # --- threshold_grids.csv ---
+        # --- threshold_grids.csv (per-model hybrid grids) ---
         grids = pd.read_csv(out_dir / "threshold_grids.csv")
         assert {"model_key", "threshold", "tn", "fp", "fn", "tp", "precision",
                 "recall", "f1", "fn_amount_sum", "tp_amount_sum"}.issubset(
             set(grids.columns)
         )
-        n_unique = len(np.unique(np.concatenate([
-            np.geomspace(1e-4, 0.05, 80), np.linspace(0.0, 1.0, 201)
-        ])))
-        assert len(grids) == 4 * n_unique  # one row per (combo, threshold)
-        # Caught + missed fraud dollars must reconstruct total fraud amount.
-        for key in grids["model_key"].unique():
-            sub = grids[grids["model_key"] == key]
+        shared = run_experiments.build_shared_grid()
+        per_model_meta = meta["threshold_grids"]["per_model"]
+        assert set(per_model_meta) == set(grids["model_key"].unique())
+        for key, sub in grids.groupby("model_key"):
+            thr = sub["threshold"].to_numpy()
+            # Sorted, unique, finite, within [0, 1]; count matches meta.
+            assert np.all(np.diff(thr) > 0)
+            assert np.isfinite(thr).all()
+            assert thr.min() >= 0.0 and thr.max() <= 1.0
+            assert len(thr) == per_model_meta[key]["n_thresholds"]
+            # Shared backbone fully contained (exact CSV float round-trip).
+            assert np.isin(shared, thr).all()
+            # Fine high-probability tail present for every model.
+            assert (thr > 0.98).any()
+            # Caught + missed fraud dollars must reconstruct total fraud amount.
             assert np.allclose(sub["tp_amount_sum"] + sub["fn_amount_sum"],
                                sub["tp_amount_sum"].max())
 
@@ -272,6 +283,7 @@ class TestRunExperiments:
                 "--sample-rows", "300",
                 "--n-jobs", "1",
                 "--random-state", "7",
+                "--cache-out", "none",
             ]
         )
         assert rc == 0
@@ -343,6 +355,15 @@ class TestRunExperiments:
         args2 = run_experiments.parse_args(["--quick", "--n-splits", "5"])
         assert args2.n_splits == 5
         assert args2.calibration_cv == 2  # still quick -> small calibration CV
+        # OOF cache resolution: skipped under --quick; default path otherwise;
+        # 'none' (any case) disables; an explicit path always wins.
+        assert args.cache_out is None  # --quick -> no cache
+        assert run_experiments.parse_args([]).cache_out == "data/processed/oof_cache.npz"
+        assert run_experiments.parse_args(["--cache-out", "none"]).cache_out is None
+        assert run_experiments.parse_args(["--cache-out", "NONE"]).cache_out is None
+        assert run_experiments.parse_args(
+            ["--quick", "--cache-out", "custom.npz"]
+        ).cache_out == "custom.npz"
 
     def test_invalid_model_rejected(self):
         with pytest.raises(SystemExit):
@@ -353,3 +374,93 @@ class TestRunExperiments:
             ["--models", "amount_only_lr,xgboost_weighted"]
         )
         assert args.model_list == ["amount_only_lr", "xgboost_weighted"]
+
+    def test_oof_cache_and_threshold_rebuild(self, synthetic_csv, tmp_path):
+        out_dir = tmp_path / "artifacts_cache"
+        cache_path = tmp_path / "cache" / "oof_cache.npz"
+        rc = run_cli(synthetic_csv, out_dir, extra_args=[
+            "--cache-out", str(cache_path),
+        ])
+        assert rc == 0
+        assert cache_path.exists()
+
+        # Cache contents: labels, amounts, raw time, fold ids, per-model OOF.
+        cache = np.load(cache_path, allow_pickle=False)
+        assert cache["y"].size == N_ROWS
+        assert cache["amounts"].size == N_ROWS
+        assert cache["raw_time"].size == N_ROWS
+        assert cache["fold_ids"].size == N_ROWS
+        cache_meta = json.loads(str(cache["meta"]))
+        expected_keys = {
+            "logistic_regression__none", "decision_tree__none",
+            "logistic_regression__k_smoteenn", "decision_tree__k_smoteenn",
+        }
+        assert set(cache_meta["model_keys"]) == expected_keys
+        for key in cache_meta["model_keys"]:
+            prob = cache[f"oof_prob__{run_experiments.sanitize_key(key)}"]
+            assert prob.size == N_ROWS
+            assert np.isfinite(prob).all()
+
+        meta = json.loads((out_dir / "experiment_meta.json").read_text())
+        assert meta["threshold_grids"]["components"]["shared_backbone_points"] == 280
+        assert set(meta["threshold_grids"]["per_model"]) == expected_keys
+
+        # Rebuild from cache: identical grids, meta updated in place, no retraining.
+        grids_before = pd.read_csv(out_dir / "threshold_grids.csv")
+        rc2 = run_experiments.main([
+            "--rebuild-thresholds-from-cache", str(cache_path),
+            "--output-dir", str(out_dir),
+        ])
+        assert rc2 == 0
+        grids_after = pd.read_csv(out_dir / "threshold_grids.csv")
+        pd.testing.assert_frame_equal(grids_before, grids_after)
+
+        meta2 = json.loads((out_dir / "experiment_meta.json").read_text())
+        assert meta2["threshold_grids"] == meta["threshold_grids"]
+        assert meta2["threshold_rebuild"]["cache"] == str(cache_path)
+        # Unrelated sections of the original meta are preserved.
+        assert meta2["dataset"]["n_rows_used"] == N_ROWS
+        assert "temporal" in meta2
+        assert meta2["failures"] == []
+
+
+class TestBuildHybridThresholds:
+    def test_compressed_probabilities_resolve_intermediate_volumes(self):
+        # Saturated OOF probabilities: all mass compressed in [0.995, 0.99999].
+        # A descending ramp keeps every in-band threshold distinct so
+        # intermediate alert volumes are resolvable (not all-or-nothing).
+        n = 5000
+        y_prob = 1.0 - np.linspace(1e-5, 5e-3, n)
+        shared = run_experiments.build_shared_grid()
+        thr = build_hybrid_thresholds(y_prob, shared)
+
+        # Sorted, unique, finite, within [0, 1], within the ~350-point budget.
+        assert np.all(np.diff(thr) > 0)
+        assert np.isfinite(thr).all()
+        assert thr.min() >= 0.0 and thr.max() <= 1.0
+        assert len(thr) <= 350
+
+        # Exact alert-rate anchors present, unrounded.
+        targets = np.asarray([5, 10, 15, 20, 25, 35, 50, 65, 80, 100,
+                              125, 150, 175, 200, 225, 250, 300, 350, 400,
+                              500, 600, 800, 1000], dtype=float)
+        for target in targets:
+            anchor = 1.0 - (target * 2.0) / n
+            assert np.isclose(thr, anchor, rtol=0, atol=1e-12).any()
+
+        # Fine tail endpoints survive without rounding.
+        assert (thr == 1.0 - 1e-6).any()
+        assert (thr == 1.0 - 1e-7).any()
+
+        # >= 15 grid points inside the compressed band.
+        in_band = thr[(thr >= 0.995) & (thr <= 1.0)]
+        assert len(in_band) >= 15
+
+        # Alert counts are monotone non-increasing and resolve at least 5
+        # distinct intermediate volumes strictly inside the band.
+        counts = (y_prob[:, None] >= thr[None, :]).sum(axis=0)
+        assert np.all(np.diff(counts) <= 0)
+        band = (thr > 0.995) & (thr < 1.0)
+        intermediate = counts[band]
+        intermediate = intermediate[(intermediate > 0) & (intermediate < n)]
+        assert len(np.unique(intermediate)) >= 5

@@ -164,6 +164,47 @@ def threshold_grid(
     return pd.DataFrame(data)
 
 
+def build_hybrid_thresholds(
+    y_prob,
+    shared_thresholds,
+    period_days: float = 2.0,
+    target_alerts_per_day: tuple[int, ...] = (
+        5, 10, 15, 20, 25, 35, 50, 65, 80, 100,
+        125, 150, 175, 200, 225, 250, 300, 350, 400,
+        500, 600, 800, 1000,
+    ),
+) -> np.ndarray:
+    """Hybrid threshold grid for saturated probability distributions.
+
+    Models whose OOF probabilities compress near 1.0 (e.g. ``xgboost_weighted``
+    or ``logistic_regression_balanced``) leave the shared grid's fine low end
+    unused and cannot resolve intermediate alert volumes. This helper unions
+    three sources **without rounding** (5th-7th decimal differences near 1.0
+    survive ``np.unique``):
+
+    - ``shared_thresholds``: the common backbone grid.
+    - ``1.0 - np.logspace(-1, -7, 25)``: a fine tail from 0.9 to 0.9999999.
+    - ``1.0 - (target * period_days) / n`` for each alert target: exact
+      quantile anchors so ``target`` alerts/day over ``period_days`` days is
+      resolvable, clamped to [0, 1].
+
+    Returns a sorted, deduplicated, finite float64 array in [0, 1]; typically
+    <= ~350 unique points.
+    """
+    p = np.asarray(y_prob, dtype=float)
+    parts = [
+        np.asarray(shared_thresholds, dtype=float),
+        1.0 - np.logspace(-1, -7, 25),
+    ]
+    n = p.size
+    if n > 0:
+        targets = np.asarray(target_alerts_per_day, dtype=float)
+        parts.append(1.0 - (targets * period_days) / n)
+    grid = np.concatenate(parts)
+    grid = grid[np.isfinite(grid)]
+    return np.unique(np.clip(grid, 0.0, 1.0))
+
+
 def business_cost_curve(
     y_true,
     y_prob,

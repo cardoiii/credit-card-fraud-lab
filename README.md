@@ -145,7 +145,7 @@ Two reference windows are monitored with PSI + Kolmogorov–Smirnov on `Amount`,
 uv run marimo edit notebooks/fraud_explorer.py
 ```
 
-<!-- Placeholder: record a short GIF of the tab 3 review-budget slider and embed it here. -->
+<img src="artifacts/figures/fraud_explorer_demo.gif" alt="Interactive marimo explorer adjusting the Daily Review Budget slider and updating P&L curves and the confusion matrix" width="560" />
 
 ## SQL data layer
 

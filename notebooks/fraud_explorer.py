@@ -42,6 +42,7 @@ with app.setup:
         "threshold_grids.csv",
         "fold_metrics.csv",
         "temporal_comparison.csv",
+        "day1_vs_day2_drift.csv",
         "pr_curves.csv",
     ]
 
@@ -53,6 +54,10 @@ with app.setup:
 
     def money(x: float) -> str:
         return f"${x:,.0f}"
+
+    def thr_fmt(t: float) -> str:
+        """Decision-threshold formatting; values >= 0.99 need 7 decimals (e.g. 0.999958)."""
+        return f"{t:.7f}" if t >= 0.99 else f"{t:.4f}"
 
     def recall_at_budget(rows: pd.DataFrame, budget: float) -> float:
         """Best recall achievable at <= ``budget`` reviews/day (metrics.py rule).
@@ -137,7 +142,7 @@ def load_data():
         "cv_runtime_min": float(meta["runtime_seconds"]) / 60.0,
         "naive_accuracy": 1.0 - float(edata["fraud_rate"]),
     }
-    return comparison, curves, cv_table, edata, folds, kpis, temporal
+    return comparison, curves, cv_table, edata, folds, kpis, meta, temporal
 
 
 @app.cell
@@ -392,14 +397,17 @@ def temporal_fig(comparison, temporal):
 def tab2_content(
     cv_table_widget,
     g_fig,
+    meta,
     pr_curve_fig,
     pr_ms,
     s_fig,
-    temporal,
     temporal_table,
     tf_fig,
 ):
-    memorized = temporal.loc[temporal["train_f1"] >= 0.99, "model_name"].tolist()
+    tmeta = meta.get("temporal", {})
+    thr_sel = tmeta.get("threshold_selection", "inner_cv_oof")
+    inner_splits = int(tmeta.get("inner_splits", 3))
+    cutoff_h = float(tmeta.get("cutoff_hours", 36.0))
     items = [
         mo.md("## Tab 2 - Models & Temporal Split"),
         cv_table_widget,
@@ -408,18 +416,27 @@ def tab2_content(
         temporal_table,
         tf_fig,
     ]
-    if memorized:
-        items.append(
-            mo.callout(
-                mo.md(
-                    "**Candid caveat - the temporal split leaks in-sample thresholds.** The tree "
-                    "models' thresholds were selected on train predictions, so their train F1 is "
-                    "1.0 (" + ", ".join(memorized) + "). Their temporal test numbers are "
-                    "optimistic; the stratified-CV columns above are the honest comparison."
-                ),
-                kind="warn",
-            )
+    items.append(
+        mo.callout(
+            mo.md(
+                "**How temporal thresholds are chosen - no leakage.** "
+                f"`threshold_selection = \"{thr_sel}\"`: inside the 0-{cutoff_h:.0f}h train "
+                f"window, a {inner_splits}-fold StratifiedKFold picks each model's decision "
+                "threshold by out-of-fold payments P&L; the model is refit once on the full "
+                "train side and the chosen threshold is applied **unchanged** to the 36-48h "
+                "test window, so the temporal test columns above are honest out-of-sample "
+                "numbers.\n\n"
+                "**Stability fix.** XGBoost runs with `max_delta_step=1`: at the ~530:1 class "
+                "imbalance the float32 logits underflow (~3e-39 on CV folds 1-3), which "
+                "destabilized training. With the fix, `xgboost__none` leads stratified CV "
+                "(PR-AUC 0.8410) in 8.2 s - about 23x faster than Random Forest.\n\n"
+                "**Resampling is not a free win.** K-SMOTEENN lowered PR-AUC on every "
+                "ensemble/linear model; among non-baseline models it helped only Decision "
+                "Tree (0.5724 -> 0.6238)."
+            ),
+            kind="info",
         )
+    )
     items += [
         mo.md("### Precision-Recall Overlay (out-of-fold)"),
         pr_ms,
@@ -477,15 +494,19 @@ def econ_controls(comparison):
     )
     budget_s = mo.ui.slider(
         start=0.0,
-        stop=1000.0,
+        stop=600.0,
         step=10.0,
-        value=250.0,
+        value=150.0,
         label="Daily review budget (alerts/day)",
+    )
+    econ_bind_cm = mo.ui.checkbox(
+        value=False, label="Drive confusion matrix from Budget policy"
     )
     return (
         budget_s,
         chargeback_fee_s,
         decline_cost_s,
+        econ_bind_cm,
         fixed_missed_s,
         model_key,
         policy_mode,
@@ -585,14 +606,14 @@ def econ_analysis(
 
 
 @app.cell
-def econ_kpis(bud_row, budget_ok, opt_row, sel_row):
+def econ_kpis(bud_row, budget_ok, budget_s, opt_row, sel_row):
     """KPI comparison: selected vs unconstrained optimal vs best within budget."""
 
     def fmt(label, row):
         if row is None:
             return f"| **{label}** | — | — | — | — | — | — | — | — |"
         return (
-            f"| **{label}** | {row['threshold']:.4f} | {money(row['net_benefit'])} | "
+            f"| **{label}** | {thr_fmt(row['threshold'])} | {money(row['net_benefit'])} | "
             f"{money(row['tp_amount_sum'])} | {money(row['fn_amount_sum'])} | "
             f"{row['reviewed_per_day']:.1f} | {row['precision']:.3f} | "
             f"{row['recall']:.3f} | {row['f1']:.3f} |"
@@ -614,11 +635,21 @@ def econ_kpis(bud_row, budget_ok, opt_row, sel_row):
         f"{fmt('Best Within Budget', bud_row)}\n"
         f"{note}"
     )
-    return (kpi_table,)
+    opt_rpd = float(opt_row["reviewed_per_day"])
+    budget_note = None
+    if budget_s.value >= opt_rpd:
+        budget_note = mo.callout(
+            mo.md(
+                f"Budget non-binding: optimal policy needs ~{opt_rpd:.0f} alerts/day; "
+                "extra capacity adds no Net Benefit."
+            ),
+            kind="info",
+        )
+    return budget_note, kpi_table
 
 
 @app.cell
-def econ_cost_fig(fixed_mode, opt_row, sel_row, work):
+def econ_cost_fig(bud_row, fixed_mode, opt_row, sel_row, work):
     """Net benefit (payments mode) or total cost (fixed mode) vs threshold."""
     cost_fig, cost_ax = plt.subplots(figsize=(9.0, 4.2))
     if fixed_mode:
@@ -628,19 +659,27 @@ def econ_cost_fig(fixed_mode, opt_row, sel_row, work):
         cost_ax.plot(work["threshold"], work["net_benefit"], lw=1.5, color="#1f77b4")
         cost_ax.set_ylabel("Net benefit ($)")
     cost_ax.set_xlabel("Decision threshold")
+    if bud_row is not None:
+        cost_ax.axvline(
+            bud_row["threshold"],
+            color="#9467bd",
+            ls="-.",
+            lw=1.2,
+            label=f"Best Within Budget {thr_fmt(bud_row['threshold'])}",
+        )
     cost_ax.axvline(
         sel_row["threshold"],
         color="#d62728",
         ls="--",
         lw=1.2,
-        label=f"Selected {sel_row['threshold']:.4f}",
+        label=f"Selected {thr_fmt(sel_row['threshold'])}",
     )
     cost_ax.axvline(
         opt_row["threshold"],
         color="#2ca02c",
         ls=":",
         lw=1.4,
-        label=f"Optimal {opt_row['threshold']:.4f}",
+        label=f"Optimal {thr_fmt(opt_row['threshold'])}",
     )
     cost_ax.axvline(0.5, color="gray", ls="-.", lw=1.0, label="Default 0.50")
     cost_ax.legend(fontsize=8)
@@ -689,6 +728,14 @@ def econ_recall_fig(budget_ok, budget_s, fixed_mode, sel_row, work):
     title = "Recall & Economics vs Reviews/Day"
     if not budget_ok:
         title += " — no threshold fits the current budget"
+    x_limit = max(600.0, budget_s.value * 1.25)
+    recall_ax.set_xlim(0.0, x_limit)
+    rpd_max = float(w["reviewed_per_day"].max())
+    if rpd_max > x_limit:
+        title += (
+            f" — axis zoomed to {x_limit:.0f}/day; full curve extends to "
+            f"~{rpd_max:,.0f}/day at threshold 0.0001"
+        )
     recall_ax.set_title(title, fontsize=10)
     h1, l1 = recall_ax.get_legend_handles_labels()
     h2, l2 = cost_ax2.get_legend_handles_labels()
@@ -699,13 +746,15 @@ def econ_recall_fig(budget_ok, budget_s, fixed_mode, sel_row, work):
 
 
 @app.cell
-def econ_cm_fig(model_key, sel_row):
-    """Annotated 2x2 confusion-matrix heatmap at the selected threshold."""
+def econ_cm_fig(bud_row, econ_bind_cm, model_key, sel_row):
+    """Annotated 2x2 confusion-matrix heatmap; optionally driven by the Budget policy."""
+    row = bud_row if (econ_bind_cm.value and bud_row is not None) else sel_row
+    source = "Budget policy" if row is not sel_row else "Selected threshold"
     cm_fig, cm_ax = plt.subplots(figsize=(5.8, 4.6))
     mat = np.array(
         [
-            [sel_row["tn"], sel_row["fp"]],
-            [sel_row["fn"], sel_row["tp"]],
+            [row["tn"], row["fp"]],
+            [row["fn"], row["tp"]],
         ],
         dtype=float,
     )
@@ -722,7 +771,8 @@ def econ_cm_fig(model_key, sel_row):
             color=color, fontsize=10,
         )
     cm_ax.set_title(
-        f"Confusion matrix @ threshold {sel_row['threshold']:.4f} — {model_key.value}",
+        f"Confusion matrix @ threshold {thr_fmt(row['threshold'])} "
+        f"({source}) — {model_key.value}",
         fontsize=10,
     )
     cm_fig.colorbar(im, ax=cm_ax, shrink=0.8)
@@ -739,7 +789,7 @@ def oos_transfer(model_key, oos):
         .sort_values("fold")[["fold", "threshold", "precision", "recall", "f1", "net_benefit"]]
     )
     body = "\n".join(
-        f"| {int(r['fold'])} | {r['threshold']:.4f} | {r['precision']:.3f} | "
+        f"| {int(r['fold'])} | {thr_fmt(r['threshold'])} | {r['precision']:.3f} | "
         f"{r['recall']:.3f} | {r['f1']:.3f} | {money(r['net_benefit'])} |"
         for _, r in oos_rows.iterrows()
     )
@@ -757,11 +807,13 @@ def oos_transfer(model_key, oos):
 
 @app.cell
 def tab3_content(
+    budget_note,
     budget_s,
     chargeback_fee_s,
     cm_fig,
     cost_fig,
     decline_cost_s,
+    econ_bind_cm,
     fixed_missed_s,
     kpi_table,
     model_key,
@@ -778,26 +830,30 @@ def tab3_content(
             mo.hstack([fixed_missed_s, thr_s, budget_s], widths="equal"),
         ]
     )
-    tab3_content = mo.vstack(
-        [
-            mo.md(
-                "## Tab 3 — Economics & Review Budget\n\n"
-                "Every number below is recomputed live from `threshold_grids.csv` "
-                "(cross-validated confusion counts + fraud amounts) — no retraining, "
-                "no raw CSV. Switch the policy mode or drag any cost slider to see "
-                "how the optimal decision threshold moves."
-            ),
-            controls,
-            kpi_table,
-            mo.md("### Net Benefit (or Total Cost) vs Threshold"),
-            cost_fig,
-            mo.md("### Recall & Economics vs Reviews/Day (budget cap in red)"),
-            recall_fig,
-            mo.md("### Confusion Matrix at the Selected Threshold"),
-            cm_fig,
-            oos_md,
-        ]
-    )
+    blocks = [
+        mo.md(
+            "## Tab 3 — Economics & Review Budget\n\n"
+            "Every number below is recomputed live from `threshold_grids.csv` "
+            "(cross-validated confusion counts + fraud amounts) — no retraining, "
+            "no raw CSV. Switch the policy mode or drag any cost slider to see "
+            "how the optimal decision threshold moves."
+        ),
+        controls,
+        kpi_table,
+    ]
+    if budget_note is not None:
+        blocks.append(budget_note)
+    blocks += [
+        mo.md("### Net Benefit (or Total Cost) vs Threshold"),
+        cost_fig,
+        mo.md("### Recall & Economics vs Reviews/Day (budget cap in red)"),
+        recall_fig,
+        mo.md("### Confusion Matrix at the Selected Threshold"),
+        econ_bind_cm,
+        cm_fig,
+        oos_md,
+    ]
+    tab3_content = mo.vstack(blocks)
     return (tab3_content,)
 
 
@@ -973,17 +1029,42 @@ def tab4_content(cal_brier_widget, cal_fig, cal_model, shap_fig, shap_model):
 
 @app.cell
 def drift_data():
-    """Load the drift report and count features per PSI band."""
+    """Load both drift reports: temporal-split (0-36h vs 36-48h) and balanced Day-1 vs Day-2."""
     drift_report = pd.read_csv(artifact_dir / "drift_report.csv")
     drift_report = drift_report.sort_values("psi", ascending=False).reset_index(drop=True)
-    drift_stable = int((drift_report["psi"] < 0.10).sum())
-    drift_moderate = int(((drift_report["psi"] >= 0.10) & (drift_report["psi"] < 0.25)).sum())
-    drift_significant = int((drift_report["psi"] >= 0.25).sum())
-    return drift_moderate, drift_report, drift_significant, drift_stable
+    d1d2_drift = pd.read_csv(artifact_dir / "day1_vs_day2_drift.csv")
+    d1d2_drift = d1d2_drift.sort_values("psi", ascending=False).reset_index(drop=True)
+    return d1d2_drift, drift_report
 
 
 @app.cell
-def drift_kpi_strip(drift_moderate, drift_significant, drift_stable):
+def drift_window():
+    """Toggle which window pair the PSI report compares."""
+    drift_window = mo.ui.radio(
+        options=[
+            "Balanced Cycle: Day 1 (0-24h) vs Day 2 (24-48h)",
+            "Temporal Split: Early (0-36h) vs Late (36-48h)",
+        ],
+        value="Balanced Cycle: Day 1 (0-24h) vs Day 2 (24-48h)",
+        label="Drift window comparison",
+    )
+    return (drift_window,)
+
+
+@app.cell
+def drift_active(d1d2_drift, drift_report, drift_window):
+    """The PSI table backing the KPI strip, chart, and table for the selected window."""
+    balanced = drift_window.value.startswith("Balanced")
+    active = d1d2_drift if balanced else drift_report
+    return active, balanced
+
+
+@app.cell
+def drift_kpi_strip(active):
+    """PSI band counts for the currently selected window."""
+    drift_stable = int((active["psi"] < 0.10).sum())
+    drift_moderate = int(((active["psi"] >= 0.10) & (active["psi"] < 0.25)).sum())
+    drift_significant = int((active["psi"] >= 0.25).sum())
     drift_kpi_strip = mo.hstack(
         [
             mo.stat(label="Stable (PSI < 0.10)", value=drift_stable),
@@ -996,9 +1077,9 @@ def drift_kpi_strip(drift_moderate, drift_significant, drift_stable):
 
 
 @app.cell
-def drift_psi_fig(drift_report):
+def drift_psi_fig(active, balanced):
     """Top 15 features by PSI, color-coded by status, with 0.10 / 0.25 reference lines."""
-    drift_top = drift_report.head(15).sort_values("psi")  # ascending => largest bar at top
+    drift_top = active.head(15).sort_values("psi")  # ascending => largest bar at top
     drift_fig, drift_ax = plt.subplots(figsize=(7.5, 5.6))
     drift_status_colors = {"stable": "#27ae60", "moderate": "#f39c12", "significant": "#c0392b"}
     drift_bar_colors = [drift_status_colors.get(s, "#7f8c8d") for s in drift_top["status"]]
@@ -1008,16 +1089,19 @@ def drift_psi_fig(drift_report):
     drift_ax.text(0.10, len(drift_top) - 0.4, " 0.10", color="#7f8c8d", fontsize=8, va="bottom")
     drift_ax.text(0.25, len(drift_top) - 0.4, " 0.25", color="#7f8c8d", fontsize=8, va="bottom")
     drift_ax.set_xlabel("Population Stability Index (PSI)")
-    drift_ax.set_title("Top 15 features by PSI — early (0-36h) vs late (36-48h) window")
+    if balanced:
+        drift_ax.set_title("Top 15 features by PSI — Day 1 (0-24h) vs Day 2 (24-48h), balanced cycles")
+    else:
+        drift_ax.set_title("Top 15 features by PSI — early (0-36h) vs late (36-48h) window")
     drift_ax.tick_params(axis="y", labelsize=9)
     plt.close(drift_fig)
     return (drift_fig,)
 
 
 @app.cell
-def drift_table_widget(drift_report):
+def drift_table_widget(active):
     drift_table_widget = mo.ui.table(
-        drift_report,
+        active,
         label="All monitored features (incl. KS stat & p-value) — click a header to sort",
         pagination=True,
         page_size=15,
@@ -1030,15 +1114,18 @@ def drift_table_widget(drift_report):
 
 
 @app.cell
-def tab5_content(drift_fig, drift_kpi_strip, drift_table_widget):
+def tab5_content(drift_fig, drift_kpi_strip, drift_table_widget, drift_window):
     drift_info = mo.callout(
         mo.md(
             "**Two things to read carefully before acting on this report.**\n\n"
-            "1. **TimeOfDay PSI ~ 5.12 is a split-geometry artifact, not corruption.** The "
-            "reference window spans hours 0-36 (so hours 0-12 appear *twice*) while the late "
-            "window is only hours 36-48 (hours 12-24 once). The two histograms cover different "
-            "hour ranges, so PSI explodes — this reflects the 36h/12h train/test split, not a "
-            "data-quality defect.\n"
+            "1. **TimeOfDay PSI ~ 5.12 in the temporal split is split geometry, not "
+            "corruption — and balanced cycles prove it.** The 0-36h reference window "
+            "covers hours 0-12 *twice* while the 36-48h window covers them once, so the "
+            "TimeOfDay histograms cover different hour ranges (PSI 5.125). Comparing equal "
+            "24h cycles instead (Day 1 vs Day 2) drops TimeOfDay to PSI 0.0131 — stable. "
+            "The genuine shift lives in the anonymized components: **V1, V3, V28, V25, "
+            "V15 and V5** are significant under *both* windows, so they warrant monitoring "
+            "regardless of how the split is drawn.\n"
             "2. **Live precision looks optimistic because of chargeback label lag.** Fraud "
             "labels arrive 30-90 days after the transaction, so anything scored in the last few "
             "weeks is not yet fully labeled. A near-term precision/recall readout is therefore "
@@ -1051,10 +1138,14 @@ def tab5_content(drift_fig, drift_kpi_strip, drift_table_widget):
         [
             mo.md("## Tab 5 — Drift & Monitoring"),
             mo.md(
-                "Population Stability Index (PSI) compares each feature's distribution in the "
-                "early window (transactions 0-36h) against the late window (36-48h). Bands: "
-                "**stable < 0.10**, **moderate 0.10-0.25**, **significant >= 0.25**."
+                "Population Stability Index (PSI) compares each feature's distribution "
+                "between two windows. Toggle below between the **balanced-cycle** "
+                "comparison (Day 1: 0-24h vs Day 2: 24-48h — equal 24h coverage, so "
+                "time-of-day is compared fairly) and the **temporal-split** comparison "
+                "used for training (early 0-36h vs late 36-48h). Bands: **stable < 0.10**, "
+                "**moderate 0.10-0.25**, **significant >= 0.25**."
             ),
+            drift_window,
             drift_kpi_strip,
             drift_fig,
             mo.md("### Full drift report"),

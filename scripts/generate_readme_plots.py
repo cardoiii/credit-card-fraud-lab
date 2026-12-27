@@ -8,7 +8,7 @@ Reads ``artifacts/*.csv`` and ``artifacts/*.json``, writes six PNGs into
 - ``pr_curves.png``         precision-recall curves for the headline models
 - ``payments_pnl_curve.png`` Payments P&L net benefit vs decision threshold
 - ``temporal_vs_cv.png``    stratified CV PR-AUC vs out-of-time split PR-AUC
-- ``drift_psi.png``         top-15 PSI features, train vs test window
+- ``drift_psi.png``         top-15 PSI, balanced Day-1 vs Day-2 cycles + TimeOfDay artifact panel
 
 The raw CSV is never loaded and no model is retrained -- every pixel comes
 from the committed experiment outputs in ``artifacts/`` (produced once by
@@ -63,6 +63,7 @@ def load_artifacts() -> dict:
         "grids": pd.read_csv(ARTIFACT_DIR / "threshold_grids.csv"),
         "temporal": pd.read_csv(ARTIFACT_DIR / "temporal_comparison.csv"),
         "drift": pd.read_csv(ARTIFACT_DIR / "drift_report.csv"),
+        "d1d2_drift": pd.read_csv(ARTIFACT_DIR / "day1_vs_day2_drift.csv"),
     }
 
 
@@ -294,31 +295,45 @@ def temporal_vs_cv(comparison: pd.DataFrame, temporal: pd.DataFrame) -> None:
     _save(fig, "temporal_vs_cv.png")
 
 
-def drift_psi(drift: pd.DataFrame) -> None:
-    """Top-15 PSI features, train (0–36h) vs test (36–48h) window.
+def drift_psi(drift: pd.DataFrame, d1d2: pd.DataFrame) -> None:
+    """Two-panel PSI figure built from committed drift reports.
 
-    TimeOfDay's PSI ≈ 5.12 is split geometry, not behavioral drift: hours
-    0–12 occur twice in the 36h train window and never in the 12h test window.
+    Left: top-15 PSI features under balanced cycles (Day 1: 0-24h vs Day 2:
+    24-48h). Right: the TimeOfDay split-geometry artifact — PSI 5.12 in the
+    36h train/test split (hours 0-12 occur twice in train) collapses to
+    0.013 under balanced 24h cycles, confirming it is geometry, not drift.
     """
-    top = drift.sort_values("psi", ascending=False).head(15).reset_index(drop=True)
+    top = d1d2.sort_values("psi", ascending=False).head(15).reset_index(drop=True)
 
-    fig, ax = plt.subplots(figsize=(9.0, 5.4), constrained_layout=True)
+    fig = plt.figure(figsize=(11.0, 5.6), constrained_layout=True)
+    gs = fig.add_gridspec(1, 2, width_ratios=[3, 1.1])
+
+    ax = fig.add_subplot(gs[0])
     y = np.arange(len(top))
     colors = top["status"].map(STATUS_COLORS)
     ax.barh(y, top["psi"], color=colors, alpha=0.9)
     for yi, v in zip(y, top["psi"]):
-        ax.text(v + 0.06, yi, f"{v:.2f}", va="center", fontsize=8)
+        ax.text(v + 0.03, yi, f"{v:.2f}", va="center", fontsize=8)
     ax.invert_yaxis()
     ax.set_yticks(y, top["column"])
     ax.axvline(0.10, color="#f39c12", ls="--", lw=1.2, label="0.10 — moderate")
     ax.axvline(0.25, color="#c0392b", ls="--", lw=1.2, label="0.25 — significant")
     ax.set_xlabel("Population Stability Index (PSI)")
-    ax.set_title(
-        "PSI by feature — top 15 (train 0–36h vs test 36–48h)\n"
-        "TimeOfDay 5.12 = split geometry: hours 0–12 occur twice in train, "
-        "never in test"
-    )
+    ax.set_title("Top-15 PSI — balanced cycles: Day 1 (0–24h) vs Day 2 (24–48h)")
     ax.legend(fontsize=8, loc="lower right")
+
+    tod_ax = fig.add_subplot(gs[1])
+    tod_split = float(drift.loc[drift["column"] == "TimeOfDay", "psi"].iloc[0])
+    tod_balanced = float(d1d2.loc[d1d2["column"] == "TimeOfDay", "psi"].iloc[0])
+    tod_labels = ["Temporal split\n(0–36h vs 36–48h)", "Balanced cycles\n(Day 1 vs Day 2)"]
+    tod_colors = ["#c0392b", "#27ae60"]
+    tod_ax.barh(tod_labels, [tod_split, tod_balanced], color=tod_colors, alpha=0.9)
+    for yi, v in enumerate([tod_split, tod_balanced]):
+        tod_ax.text(v * 1.4, yi, f"{v:.3f}", va="center", fontsize=8)
+    tod_ax.set_xscale("log")
+    tod_ax.set_xlim(0.005, 30)
+    tod_ax.axvline(0.25, color="#c0392b", ls="--", lw=1.0)
+    tod_ax.set_title("TimeOfDay PSI:\nsplit geometry vs balanced cycles", fontsize=9)
     _save(fig, "drift_psi.png")
 
 
@@ -330,7 +345,7 @@ def main() -> None:
     pr_curves(a["curves"], a["eda"]["fraud_rate"])
     payments_pnl_curve(a["grids"])
     temporal_vs_cv(a["comparison"], a["temporal"])
-    drift_psi(a["drift"])
+    drift_psi(a["drift"], a["d1d2_drift"])
 
 
 if __name__ == "__main__":
